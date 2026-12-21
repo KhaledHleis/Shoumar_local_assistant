@@ -1,0 +1,773 @@
+import datetime, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import urllib.parse, urllib.request, uuid
+from zoneinfo import ZoneInfo
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+import soundfile as sf
+from kokoro_onnx import Kokoro
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.expanduser(os.environ.get("SHOUMAR_DATA", os.path.join(HERE, "vault")))
+TOKEN = os.environ["TELEGRAM_TOKEN"]
+CHAT_ID = int(os.environ["TELEGRAM_CHAT_ID"])
+CAL_ID = os.environ["GOOGLE_CALENDAR_ID"]
+REMIND_MIN = int(os.environ.get("REMIND_MINUTES", "30"))
+API = f"https://api.telegram.org/bot{TOKEN}"
+TZ = ZoneInfo("Europe/Paris")
+LISTS = {"groceries": "groceries.md", "todo": "todo.md"}
+LIST_KEYWORDS = ("grocer", "courses", "shopping", "supermarch")
+REMINDED_FILE = os.path.join(HERE, "reminded.json")
+MODEL = os.environ.get("SHOUMAR_MODEL", "haiku")
+EFFORT = os.environ.get("SHOUMAR_EFFORT", "low")
+BRAIN_DIR = os.path.join(DATA_DIR, "brain")  # Shoumar's own notes
+TRASH_DIR = os.path.join(DATA_DIR, "trash")  # old versions and deleted notes
+HISTORY_FILE = os.path.join(HERE, "history.json")
+CHECKINS_FILE = os.path.join(HERE, "checkins.json")
+TIDY_FILE = os.path.join(HERE, "last_tidy.txt")
+TIDY_MODEL = os.environ.get("SHOUMAR_TIDY_MODEL", "sonnet")
+TIDY_HOUR = 3                # tidy-up runs between this hour and QUIET_TO
+TIDY_MAX_DELETES = 5         # per run
+VOICE_CHANCE = float(os.environ.get("SHOUMAR_VOICE_CHANCE", "0.2"))  # share of replies sent as voice
+QUIET_FROM, QUIET_TO = 22, 7          # no check-ins between these hours
+MAX_PER_DAY = 3
+MIN_GAP = datetime.timedelta(hours=2)
+MAX_LATE = datetime.timedelta(hours=3)  # older missed check-ins are dropped
+os.makedirs(BRAIN_DIR, exist_ok=True)
+os.makedirs(TRASH_DIR, exist_ok=True)
+try:
+    with open(HISTORY_FILE, encoding="utf-8") as f:
+        history = json.load(f)
+except (FileNotFoundError, ValueError):
+    history = []
+opened_now = set()  # notes the model has read while answering the current message
+
+
+def add_history(who, text):
+    history.append([who, text])
+    del history[:-20]
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False)
+
+
+# ---------- Google Calendar ----------
+def make_cal():
+    creds = service_account.Credentials.from_service_account_file(
+        os.path.join(HERE, "google-key.json"),
+        scopes=["https://www.googleapis.com/auth/calendar"])
+    return build("calendar", "v3", credentials=creds, cache_discovery=False)
+
+
+cal = make_cal()
+
+
+def upcoming_events(days=14):
+    now = datetime.datetime.now(TZ)
+    res = cal.events().list(
+        calendarId=CAL_ID, timeMin=now.isoformat(),
+        timeMax=(now + datetime.timedelta(days=days)).isoformat(),
+        singleEvents=True, orderBy="startTime", maxResults=50).execute()
+    lines = []
+    for e in res.get("items", []):
+        s = e["start"].get("dateTime", e["start"].get("date"))
+        en = e["end"].get("dateTime", e["end"].get("date"))
+        lines.append(f'{e["id"]} | {s} -> {en} | {e.get("summary", "(no title)")}')
+    return "\n".join(lines) or "(no events)"
+
+
+def to_rfc3339(s):
+    d = datetime.datetime.fromisoformat(s)
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=TZ)
+    return d.isoformat()
+
+
+def add_event(a):
+    print("create_event:", a, flush=True)
+    start, end = a["start"], a.get("end")
+    if "T" in start:
+        start = to_rfc3339(start)
+        end = to_rfc3339(end) if end else (
+            datetime.datetime.fromisoformat(start) + datetime.timedelta(hours=1)
+        ).isoformat()
+        body = {"start": {"dateTime": start}, "end": {"dateTime": end}}
+    else:
+        d = datetime.date.fromisoformat(start)
+        body = {"start": {"date": start},
+                "end": {"date": (d + datetime.timedelta(days=1)).isoformat()}}
+    body["summary"] = a["title"]
+    cal.events().insert(calendarId=CAL_ID, body=body).execute()
+    return f"✓ Added: {a['title']} ({start[:16].replace('T', ' ')})"
+
+
+def delete_event(a):
+    cal.events().delete(calendarId=CAL_ID, eventId=a["id"]).execute()
+    return f"✓ Deleted: {a.get('title', 'event')}"
+
+
+# ---------- Notes (markdown files inside DATA_DIR only) ----------
+def note_path(rel):
+    root = os.path.realpath(DATA_DIR)
+    p = os.path.realpath(os.path.join(root, rel))
+    if not p.startswith(root + os.sep) or not p.endswith(".md"):
+        raise ValueError(f"path not allowed: {rel}")
+    return p
+
+
+def read_note(rel, default=""):
+    try:
+        with open(note_path(rel), encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return default
+
+
+def write_note(rel, text, append=False):
+    p = note_path(rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    existing = read_note(rel)
+    if append:
+        sep = "" if (not existing or existing.endswith("\n")) else "\n"
+        out = existing + sep + text.rstrip("\n") + "\n"
+    else:
+        if existing:
+            shutil.copy(p, p + ".bak")
+        out = text.rstrip("\n") + "\n"
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(out)
+
+
+def open_items(name):
+    return ["• " + l[6:] for l in read_note(LISTS[name]).splitlines()
+            if l.startswith("- [ ] ")]
+
+
+def add_item(a):
+    name, item = a["list"], a["text"].strip()
+    if name not in LISTS:
+        raise ValueError(f"unknown list: {name}")
+    for l in read_note(LISTS[name]).splitlines():
+        if l.startswith("- [ ] ") and l[6:].strip().lower() == item.lower():
+            return f"• Already on {name}: {item}"
+    write_note(LISTS[name], f"- [ ] {item}", append=True)
+    return f"✓ Added to {name}: {item}"
+
+
+def remove_item(a):
+    name, item = a["list"], a["text"].strip().lower()
+    if name not in LISTS:
+        raise ValueError(f"unknown list: {name}")
+    lines = read_note(LISTS[name]).splitlines()
+    kept = [l for l in lines if not (l.startswith("- [ ] ") and item in l[6:].lower())]
+    if len(kept) == len(lines):
+        return f"✗ Not found on {name}: {a['text']}"
+    write_note(LISTS[name], "\n".join(kept))
+    return f"✓ Removed from {name}: {a['text']} ({len(lines) - len(kept)})"
+
+
+def remember(a):
+    write_note("memory.md", "- " + a["text"].strip(), append=True)
+    return f"✓ Remembered: {a['text'].strip()}"
+
+
+def forget(a):
+    needle = a["text"].strip().lower()
+    lines = read_note("memory.md").splitlines()
+    kept = [l for l in lines if not (needle and needle in l.lower())]
+    if len(kept) == len(lines):
+        return f"✗ Not found in memory: {a['text']}"
+    write_note("memory.md", "\n".join(kept))
+    return f"✓ Forgot: {a['text']} ({len(lines) - len(kept)})"
+
+
+# ---------- Memory vault (the model's own notes, in brain/) ----------
+def slug(name):
+    name = os.path.basename(str(name).strip()).lower().removesuffix(".md")
+    name = re.sub(r"[^\w]+", "-", name).strip("-")[:60]
+    if not name:
+        raise ValueError("empty note name")
+    return name
+
+
+def brain_file(name):
+    return os.path.join(BRAIN_DIR, slug(name) + ".md")
+
+
+def brain_index():
+    """One line per note: name, tags, summary. This is all the model sees at first."""
+    lines = []
+    for f in sorted(os.listdir(BRAIN_DIR)):
+        if not f.endswith(".md"):
+            continue
+        with open(os.path.join(BRAIN_DIR, f), encoding="utf-8") as fh:
+            text = fh.read()
+        tags = re.search(r"^tags: \[(.*)\]$", text, re.M)
+        summary = re.search(r"^summary: (.*)$", text, re.M)
+        first = next((l for l in text.splitlines() if l.strip()), "")
+        lines.append(f"{f[:-3]} [{tags.group(1) if tags else ''}] "
+                     f"{summary.group(1) if summary else first[:100]}")
+    return "\n".join(lines) or "(no notes yet)"
+
+
+def to_trash(path):
+    stamp = datetime.datetime.now(TZ).strftime("%Y%m%d-%H%M%S-%f")
+    shutil.move(path, os.path.join(TRASH_DIR, f"{stamp}-{os.path.basename(path)}"))
+
+
+def write_memory(a):
+    name, path = slug(a["name"]), brain_file(a["name"])
+    exists = os.path.exists(path)
+    if exists and name not in opened_now:
+        raise ValueError(f"open {name} before rewriting it")
+    tags = a.get("tags") or []
+    if isinstance(tags, str):
+        tags = tags.split(",")
+    tags = ", ".join(" ".join(str(t).split()) for t in tags)
+    summary = " ".join(str(a.get("summary", "")).split())
+    content = a["content"].strip()
+    if content.startswith("---"):  # drop a header copied from the old version
+        content = content.split("---", 2)[-1].strip()
+    if not content:
+        raise ValueError("empty note")
+    if exists:
+        to_trash(path)
+    today = datetime.datetime.now(TZ).date().isoformat()
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"---\ntags: [{tags}]\nsummary: {summary}\nupdated: {today}\n---\n{content}\n")
+    return f"📝 {'Updated' if exists else 'Saved'}: {name}"
+
+
+def delete_memory(a):
+    path = brain_file(a["name"])
+    if not os.path.exists(path):
+        return f"✗ No such note: {a['name']}"
+    to_trash(path)
+    return f"🗑 Moved to trash: {slug(a['name'])}"
+
+
+# ---------- Check-ins (the model picks when and why, the code enforces the limits) ----------
+def load_checkins():
+    try:
+        with open(CHECKINS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {"pending": [], "sent": [], "unanswered": False}
+
+
+def save_checkins(c):
+    with open(CHECKINS_FILE, "w", encoding="utf-8") as f:
+        json.dump(c, f, ensure_ascii=False, indent=1)
+
+
+def free_slot(t, taken):
+    """First time from t that respects quiet hours, the daily maximum and the gap."""
+    while True:
+        if t.hour >= QUIET_FROM:
+            t = (t + datetime.timedelta(days=1)).replace(hour=QUIET_TO, minute=0)
+        elif t.hour < QUIET_TO:
+            t = t.replace(hour=QUIET_TO, minute=0)
+        elif sum(x.date() == t.date() for x in taken) >= MAX_PER_DAY:
+            t = (t + datetime.timedelta(days=1)).replace(hour=QUIET_TO, minute=0)
+        else:
+            close = [x for x in taken if abs(x - t) < MIN_GAP]
+            if not close:
+                return t
+            t = max(close) + MIN_GAP
+
+
+def schedule_checkin(a):
+    t = datetime.datetime.fromisoformat(a["at"])
+    t = t.replace(tzinfo=TZ) if t.tzinfo is None else t.astimezone(TZ)
+    if t <= datetime.datetime.now(TZ):
+        raise ValueError("that time is already past")
+    c = load_checkins()
+    taken = [datetime.datetime.fromisoformat(x)
+             for x in c["sent"] + [p["at"] for p in c["pending"]]]
+    t = free_slot(t.replace(second=0, microsecond=0), taken)
+    is_random = a.get("random") is True
+    c["pending"].append({"id": uuid.uuid4().hex[:6], "at": t.isoformat(),
+                         "why": a["why"].strip(), "random": is_random})
+    save_checkins(c)
+    # random ones stay a surprise
+    return "" if is_random else f"🕒 I'll check in {t:%a %d/%m at %H:%M}"
+
+
+def cancel_checkin(a):
+    c = load_checkins()
+    kept = [p for p in c["pending"] if p["id"] != a["id"]]
+    if len(kept) == len(c["pending"]):
+        return f"✗ No such check-in: {a['id']}"
+    c["pending"] = kept
+    save_checkins(c)
+    return ""
+
+
+def checkin_listing():
+    return "\n".join(f'{p["id"]} | {p["at"][:16]} | {"random | " if p["random"] else ""}{p["why"]}'
+                     for p in load_checkins()["pending"]) or "(none)"
+
+
+# ---------- Voice (Kokoro on the laptop speakers) ----------
+tts = Kokoro(os.path.join(HERE, "kokoro-v1.0.onnx"),
+             os.path.join(HERE, "voices-v1.0.bin"))
+speak_lock = threading.RLock()  # one sentence at a time; re-entrant for the stop handler
+
+
+def send_voice_note(text):
+    """Telegram voice message, with the words as its caption."""
+    spoken = re.sub(r"[^\w\s.,!?;:'’()%€$-]+", "", text).strip()
+    call("sendChatAction", chat_id=CHAT_ID, action="record_voice")
+    with tempfile.NamedTemporaryFile(suffix=".ogg") as tmp:
+        with speak_lock:
+            samples, rate = tts.create(spoken, voice="af_heart", lang="en-us")
+        sf.write(tmp.name, samples, rate, format="OGG", subtype="OPUS")
+        with open(tmp.name, "rb") as f:
+            audio = f.read()
+    edge = uuid.uuid4().hex
+    body = b""
+    for field, value in (("chat_id", str(CHAT_ID)), ("caption", text)):
+        body += (f'--{edge}\r\nContent-Disposition: form-data; name="{field}"'
+                 f"\r\n\r\n{value}\r\n").encode()
+    body += (f'--{edge}\r\nContent-Disposition: form-data; name="voice"; filename="voice.ogg"'
+             "\r\nContent-Type: audio/ogg\r\n\r\n").encode() + audio + f"\r\n--{edge}--\r\n".encode()
+    req = urllib.request.Request(f"{API}/sendVoice", data=body, headers={
+        "Content-Type": f"multipart/form-data; boundary={edge}"})
+    with urllib.request.urlopen(req, timeout=70) as r:
+        r.read()
+
+
+def send_reply(text, may_be_voice):
+    # lists, action reports and long texts always stay plain text
+    if (may_be_voice and len(text) <= 600 and "\n" not in text
+            and random.random() < VOICE_CHANCE):
+        try:
+            return send_voice_note(text)
+        except Exception as e:
+            print("voice note error:", type(e).__name__, flush=True)
+    call("sendMessage", chat_id=CHAT_ID, text=text)
+
+
+def show_speaking(done):
+    """Keep "recording voice..." on Telegram until done is set (it expires after ~5 s)."""
+    while not done.is_set():
+        try:
+            call("sendChatAction", chat_id=CHAT_ID, action="record_voice")
+        except Exception as e:
+            print("status error:", type(e).__name__, flush=True)
+        done.wait(4)
+
+
+def say(a):
+    text = a["text"].strip()
+    done = threading.Event()
+    threading.Thread(target=show_speaking, args=(done,), daemon=True).start()
+    try:
+        with speak_lock, tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
+            samples, rate = tts.create(text, voice="af_heart", lang="en-us")
+            samples = samples / max(abs(samples).max(), 1e-6) * 0.99  # full volume
+            sf.write(tmp.name, samples, rate)
+            subprocess.run(["aplay", "-q", tmp.name], check=True,
+                           capture_output=True, timeout=300)
+    finally:
+        done.set()  # also runs if speaking fails
+    return f"🔊 Said: {text}"
+
+
+def volume(arg):
+    """/volume shows the level, /volume 0-100 sets it."""
+    wp = shutil.which("wpctl")  # PipeWire; otherwise plain ALSA
+    sink = "@DEFAULT_AUDIO_SINK@"
+
+    def run(*cmd):
+        return subprocess.run(cmd, check=True, capture_output=True,
+                              text=True, timeout=10).stdout.strip()
+
+    if arg:
+        arg = arg.rstrip("%")
+        if not (arg.isdecimal() and int(arg) <= 100):
+            return "Usage: /volume 0-100"
+        if wp:
+            run(wp, "set-volume", sink, f"{arg}%")
+            run(wp, "set-mute", sink, "0")
+        else:
+            run("amixer", "sset", "Master", f"{arg}%", "unmute")
+    if wp:
+        out = run(wp, "get-volume", sink)  # e.g. "Volume: 0.50 [MUTED]"
+        level = round(float(out.split()[1]) * 100)
+        return f"🔊 Volume: {level}%" + (" (muted)" if "MUTED" in out else "")
+    return run("amixer", "sget", "Master").splitlines()[-1].strip()
+
+
+HANDLERS = {"create_event": add_event, "delete_event": delete_event,
+            "add_item": add_item, "remove_item": remove_item,
+            "remember": remember, "forget": forget,
+            "write_memory": write_memory, "delete_memory": delete_memory,
+            "schedule_checkin": schedule_checkin, "cancel_checkin": cancel_checkin, "say": say}
+
+
+# ---------- Telegram ----------
+def call(method, **params):
+    data = urllib.parse.urlencode(params).encode()
+    req = urllib.request.Request(f"{API}/{method}", data=data)
+    with urllib.request.urlopen(req, timeout=70) as r:
+        return json.load(r)
+
+
+def notify(text):
+    try:
+        call("sendMessage", chat_id=CHAT_ID, text=text)
+    except Exception as e:
+        print("notify error:", e, flush=True)
+
+
+def announce(text):
+    """Server status: send it on Telegram and say it on the speakers."""
+    notify(text)
+    try:
+        say({"text": text.lstrip("🟢🔴 ")})
+    except Exception as e:
+        print("say error:", e, flush=True)
+
+
+# ---------- Claude ----------
+HEADER = """You are Shoumar, Khaled's friendly personal assistant on Telegram. You help him plan his private life (hobbies, errands, cooking, free time) and you keep his lists and notes. Keep replies short, 1-3 sentences (lists excepted)."""
+
+ACTIONS = """Reply with ONLY a JSON object, no other text:
+{"reply": "<short message to him>", "actions": []}
+Allowed actions:
+{"type": "create_event", "title": "...", "start": "YYYY-MM-DDTHH:MM", "end": "YYYY-MM-DDTHH:MM"}  (all-day: start "YYYY-MM-DD", no end)
+{"type": "delete_event", "id": "<id from the calendar list>", "title": "..."}
+{"type": "add_item", "list": "groceries" or "todo", "text": "..."}
+{"type": "remove_item", "list": "groceries" or "todo", "text": "..."}  (removes items containing that text)
+{"type": "remember", "text": "<a lasting fact about him, e.g. work hours or a habit>"}
+{"type": "forget", "text": "..."}  (removes lines containing that text from memory.md)
+{"type": "open_memory", "name": "<note name from your vault index>"}  (read a note)
+{"type": "write_memory", "name": "short-topic-name", "tags": ["..."], "summary": "<one line>", "content": "<the whole note in markdown>"}  (creates or replaces one of your notes)
+{"type": "delete_memory", "name": "..."}  (moves a note to the trash)
+{"type": "schedule_checkin", "at": "YYYY-MM-DDTHH:MM", "why": "<note to your future self, with the context>", "random": false}
+{"type": "cancel_checkin", "id": "<id from the check-in list>"}
+{"type": "say", "text": "..."}  (speaks aloud on the home server's speakers)
+Rules:
+- Only use actions when he clearly asks, or agrees to your suggestion. If you are only suggesting, leave actions empty. Your vault is the exception: manage it yourself without being asked.
+- Vault: your own long-term memory. Save what will still matter next month (tastes, people, habits, decisions, ongoing projects, things he asks you to note). Skip passing moods, one-off errands and small talk. Never save passwords, keys or bank details.
+- Prefer updating an existing note over creating a new one. Link related notes with [[note-name]]. Reuse existing tags.
+- The index shows only name, tags and summary. When you need what is inside a note, and always before rewriting an existing one, reply with ONLY open_memory actions; you will then be called again with the contents. Keep everything still true when you rewrite.
+- When he says something is no longer true, correct or delete the note (or use forget for memory.md).
+- Check-ins: you can message him first. Schedule one to follow up on something (after a task, a date, an exam) without being asked, with all the context in why. Also keep about one casual one ("random": true) pending within the next few days, at an irregular time of your choosing. Cancel those that no longer make sense, and respect it if he wants fewer. At most 3 a day, 2 hours apart, none from 22:00 to 07:00; the system moves them if needed.
+- memory.md is only for a few core facts you need every time; put details in the vault. The lists are not part of the vault.
+- Use remember only for lasting facts he states about himself, or when he asks you to remember something.
+- When you include actions, word your reply as what you are about to do ("Adding tomatoes to groceries"), never as already done: the system adds a check-mark line once it really worked.
+- Reminders are sent automatically MINUTES_HERE minutes before every timed event, with the grocery list attached when the event title contains "groceries" or "courses". To remind him of something at a certain time, create a calendar event for it.
+- If he asks what is on a list, or says he is going shopping, show the list in your reply, one item per line.
+- You have a voice: the say action plays through speakers. When his message asks you to say, tell, announce or read something (for example "say something" or "tell me a joke"), you MUST include a say action with the words to speak, in English, and keep reply very short. This counts as him clearly asking. On your own initiative, use say only rarely, never between 22:00 and 07:00, and never for private details.
+- When he asks you to tell him a story, put the whole story (under 250 words) in that say action. This is an exception to the short-reply limit."""
+
+
+def run_claude(prompt, model=MODEL, effort=EFFORT):
+    return subprocess.run(
+        ["claude", "-p", prompt, "--model", model, "--effort", effort,
+         "--tools", "", "--no-session-persistence"],
+        capture_output=True, text=True, timeout=180)
+
+
+def ask_claude(text, why=None):
+    """why is set for a check-in; then it returns None when there is nothing to send."""
+    now = datetime.datetime.now(TZ).strftime("%A %Y-%m-%d %H:%M")
+    convo = "\n".join(f"{who}: {t}" for who, t in history[-8:]) or "(start of conversation)"
+    prompt = (
+        f"{HEADER}\nCurrent date and time: {now} (Europe/Paris).\n\n"
+        f"Notes about him (memory.md):\n{read_note('memory.md', '(empty)')}\n\n"
+        f"Grocery list (groceries.md):\n{read_note('groceries.md', '(empty)')}\n\n"
+        f"To-do list (todo.md):\n{read_note('todo.md', '(empty)')}\n\n"
+        f"Your memory vault index (name [tags] summary):\n{brain_index()}\n\n"
+        f"His personal calendar, next 14 days (id | start -> end | title). "
+        f"It does not include his work calendar, so use the work hours from the notes instead:\n"
+        f"{upcoming_events()}\n\n"
+        f"Recent conversation:\n{convo}\n\n"
+        f"Your pending check-ins (id | time | note):\n{checkin_listing()}\n\n"
+        + (f"His new message:\n{text}\n\n" if why is None else
+           f"This is NOT a message from him. A check-in you scheduled is due now. Your note: {why}\n"
+           "Put the message to send him in reply, or leave reply empty if it no longer makes sense. "
+           "Only memory reading and check-in actions are allowed now.\n\n")
+        + ACTIONS.replace("MINUTES_HERE", str(REMIND_MIN))
+    )
+    opened_now.clear()
+    opened = ""
+    for attempt in range(3):
+        r = run_claude(prompt + opened)
+        out = r.stdout.strip()
+        if not out:
+            print("claude error:", r.stderr.strip()[:300], flush=True)
+            return None if why is not None else "Error: " + r.stderr.strip()[:300]
+        try:
+            data = json.loads(out[out.index("{"): out.rindex("}") + 1])
+        except ValueError:
+            return None if why is not None else out
+        wanted = []
+        for a in data.get("actions", []):
+            # reads, and rewrites of a note it hasn't read yet, need another round
+            if a.get("type") in ("open_memory", "write_memory"):
+                try:
+                    name, path = slug(a["name"]), brain_file(a["name"])
+                except (KeyError, ValueError):
+                    continue
+                unread = name not in opened_now
+                if unread and (a["type"] == "open_memory" or os.path.exists(path)):
+                    wanted.append(name)
+        if not wanted or attempt == 2:
+            break
+        for name in dict.fromkeys(wanted):
+            opened_now.add(name)
+            body = read_note(f"brain/{name}.md", "(no such note)")
+            opened += f"\n\nOpened note {name}:\n{body}"
+        opened += "\n\nThe notes you asked for are above. Now give your final JSON answer."
+    done = []
+    for a in data.get("actions", []):
+        if a.get("type") == "open_memory":
+            continue
+        if why is not None and a.get("type") not in ("schedule_checkin", "cancel_checkin"):
+            continue
+        try:
+            done.append(HANDLERS[a["type"]](a))
+        except Exception as e:
+            print("action failed:", a, e, flush=True)
+            done.append(f"✗ Failed ({a.get('type')}): {e}")
+    done = [d for d in done if d]
+    reply = data.get("reply", "")
+    if why is not None:
+        return reply.strip() or None
+    if any(d.startswith("✗") for d in done):
+        reply = "⚠️ Not everything worked:"
+    if done:
+        reply += "\n\n" + "\n".join(done)
+    return reply or "(done)"
+
+
+# ---------- Reminders (no Claude involved) ----------
+def load_reminded():
+    try:
+        with open(REMINDED_FILE) as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
+
+
+def save_reminded(s):
+    with open(REMINDED_FILE, "w") as f:
+        json.dump(sorted(s)[-300:], f)
+
+
+def reminder_loop():
+    svc = make_cal()  # its own connection: the Google client is not thread-safe
+    reminded = load_reminded()
+    while True:
+        try:
+            now = datetime.datetime.now(TZ)
+            midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            res = svc.events().list(
+                calendarId=CAL_ID, timeMin=midnight.isoformat(),
+                timeMax=(now + datetime.timedelta(minutes=REMIND_MIN)).isoformat(),
+                singleEvents=True, orderBy="startTime", maxResults=50).execute()
+            for e in res.get("items", []):
+                eid, title = e["id"], e.get("summary", "(no title)")
+                if eid in reminded:
+                    continue
+                start = e["start"].get("dateTime")
+                if start:
+                    mins = round((datetime.datetime.fromisoformat(start) - now)
+                                 .total_seconds() / 60)
+                    if mins < 0:
+                        continue  # already started
+                    text = f"⏰ In {mins} min: {title}"
+                elif e["start"].get("date") == now.date().isoformat() and now.hour >= 8:
+                    text = f"📅 Today: {title}"
+                else:
+                    continue
+                if any(k in title.lower() for k in LIST_KEYWORDS):
+                    items = open_items("groceries")
+                    if items:
+                        text += "\n\nGroceries:\n" + "\n".join(items)
+                notify(text)
+                reminded.add(eid)
+                save_reminded(reminded)
+        except Exception as ex:
+            print("reminder error:", ex, flush=True)
+        time.sleep(60)
+
+
+def run_due_checkins():
+    # called from the main loop, so it never runs at the same time as a reply
+    c = load_checkins()
+    now = datetime.datetime.now(TZ)
+    due = [p for p in c["pending"] if datetime.datetime.fromisoformat(p["at"]) <= now]
+    if not due:
+        return
+    p = min(due, key=lambda x: x["at"])
+    c["pending"].remove(p)
+    save_checkins(c)  # removed first, so a failure can't make it repeat
+    late = now - datetime.datetime.fromisoformat(p["at"]) > MAX_LATE
+    quiet = now.hour >= QUIET_FROM or now.hour < QUIET_TO
+    if late or quiet or (p["random"] and c["unanswered"]):
+        return
+    text = ask_claude("", why=p["why"])
+    if not text:
+        return
+    send_reply(text, True)
+    add_history("Shoumar", text)
+    c = load_checkins()  # the model may have scheduled the next one
+    today = now.date().isoformat()
+    c["sent"] = [x for x in c["sent"] if x[:10] >= today] + [now.isoformat()]
+    c["unanswered"] = True
+    save_checkins(c)
+
+
+# ---------- Nightly tidy-up ----------
+TIDY = """You are Shoumar's nightly memory tidy-up. Nobody is chatting with you. Reply with ONLY a JSON object:
+{"summary": "<at most two short lines on what you changed>", "actions": []}
+Allowed actions:
+{"type": "write_memory", "name": "...", "tags": ["..."], "summary": "<one line>", "content": "<the whole note>"}
+{"type": "delete_memory", "name": "..."}
+{"type": "schedule_checkin", "at": "YYYY-MM-DDTHH:MM", "why": "<note to your future self>", "random": false}
+{"type": "cancel_checkin", "id": "..."}
+Jobs:
+1. Merge duplicate or overlapping notes (write the merged note, then delete the others). Never lose a fact that is still true.
+2. Where facts conflict, keep the newer one. Fix tags, summaries and [[links]].
+3. Delete a note only if it is merged elsewhere or clearly obsolete. When unsure, keep it. Change nothing that is already fine.
+4. Plan check-ins for the coming days from the calendar, notes and recent conversation: follow-ups with a clear reason, plus one or two casual ones ("random": true) at irregular times. Cancel pending ones that no longer make sense. At most 3 a day, 2 hours apart, none from 22:00 to 07:00.
+Never store passwords, keys or bank details."""
+
+
+def tidy_up():
+    notes, size = [], 0
+    paths = [os.path.join(BRAIN_DIR, f) for f in os.listdir(BRAIN_DIR) if f.endswith(".md")]
+    opened_now.clear()  # only notes shown in full may be changed
+    for path in sorted(paths, key=os.path.getmtime, reverse=True):
+        with open(path, encoding="utf-8") as f:
+            body = f.read()
+        if size + len(body) > 50000:
+            continue
+        size += len(body)
+        opened_now.add(os.path.basename(path)[:-3])
+        notes.append(f"=== {os.path.basename(path)[:-3]} ===\n{body}")
+    convo = "\n".join(f"{who}: {t[:500]}" for who, t in history) or "(none)"
+    now = datetime.datetime.now(TZ).strftime("%A %Y-%m-%d %H:%M")
+    r = run_claude(
+        f"{TIDY}\n\nNow: {now} (Europe/Paris)\n\nCore facts (memory.md, read only):\n"
+        f"{read_note('memory.md', '(empty)')}\n\nIndex:\n{brain_index()}\n\n"
+        "Notes:\n" + "\n".join(notes) +
+        f"\n\nPending check-ins:\n{checkin_listing()}\n\nCalendar:\n{upcoming_events()}"
+        f"\n\nRecent conversation:\n{convo}", TIDY_MODEL, "medium")
+    out = r.stdout.strip()
+    data = json.loads(out[out.index("{"): out.rindex("}") + 1])
+    changes, write_failed, deletes = [], False, 0
+    allowed = ("write_memory", "delete_memory", "schedule_checkin", "cancel_checkin")
+    # writes go first, so a note is never deleted before its merged copy exists
+    for a in sorted(data.get("actions", []), key=lambda a: a.get("type") == "delete_memory"):
+        kind = a.get("type")
+        if kind not in allowed:
+            continue
+        try:
+            if kind == "delete_memory":
+                if write_failed or deletes >= TIDY_MAX_DELETES or slug(a["name"]) not in opened_now:
+                    continue
+                deletes += 1
+            result = HANDLERS[kind](a)
+            if kind.endswith("_memory"):
+                changes.append(result)
+        except Exception as e:
+            write_failed = write_failed or kind == "write_memory"
+            print("tidy action failed:", a, e, flush=True)
+    if not changes:
+        return "Tidy-up done, no notes changed."
+    return "🌙 " + str(data.get("summary", "Tidy-up done.")) + "\n" + "\n".join(changes)
+
+
+def maybe_tidy():
+    now = datetime.datetime.now(TZ)
+    today = now.date().isoformat()
+    if not TIDY_HOUR <= now.hour < QUIET_TO:
+        return
+    try:
+        with open(TIDY_FILE) as f:
+            if f.read() == today:
+                return
+    except FileNotFoundError:
+        pass
+    with open(TIDY_FILE, "w") as f:
+        f.write(today)  # written first: a failure waits for the next night
+    report = tidy_up()
+    if report.startswith("🌙"):
+        call("sendMessage", chat_id=CHAT_ID, text=report[:4000], disable_notification="true")
+
+
+# ---------- Start ----------
+def on_stop(signum, frame):
+    state = subprocess.run(["systemctl", "is-system-running"],
+                           capture_output=True, text=True).stdout.strip()
+    announce("🔴 Server is shutting down." if state == "stopping"
+           else "Shoumar is restarting.")
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, on_stop)
+
+with open("/proc/uptime") as f:
+    uptime = float(f.read().split()[0])
+announce("🟢 Server is up. Shoumar is online." if uptime < 300 else "Shoumar restarted.")
+
+threading.Thread(target=reminder_loop, daemon=True).start()
+
+offset = None
+print("Shoumar running. Ctrl+C to stop.", flush=True)
+while True:
+    try:
+        params = {"timeout": 50}
+        if offset:
+            params["offset"] = offset
+        for u in call("getUpdates", **params)["result"]:
+            offset = u["update_id"] + 1
+            msg = u.get("message")
+            if not msg or msg["chat"]["id"] != CHAT_ID or "text" not in msg:
+                continue
+            text = msg["text"]
+            c = load_checkins()
+            c["unanswered"] = False
+            save_checkins(c)
+            if text.startswith("/remember "):
+                remember({"text": text[10:]})
+                reply = "Saved."
+            elif text == "/say" or text.startswith("/say "):
+                phrase = text[4:].strip()
+                if not phrase:
+                    reply = "Usage: /say <phrase>"
+                else:
+                    try:
+                        reply = say({"text": phrase})
+                    except Exception as e:
+                        print("say error:", e, flush=True)
+                        reply = f"✗ Could not speak: {e}"
+            elif text == "/volume" or text.startswith("/volume "):
+                try:
+                    reply = volume(text[7:].strip())
+                except Exception as e:
+                    print("volume error:", e, flush=True)
+                    reply = f"✗ Volume failed: {e}"
+            elif text == "/tidy":
+                call("sendChatAction", chat_id=CHAT_ID, action="typing")
+                try:
+                    reply = tidy_up()[:4000]
+                except Exception as e:
+                    print("tidy error:", e, flush=True)
+                    reply = f"✗ Tidy-up failed: {e}"
+            elif text in ("/groceries", "/todo"):
+                reply = "\n".join(open_items(text[1:])) or "The list is empty."
+            else:
+                call("sendChatAction", chat_id=CHAT_ID, action="typing")
+                add_history("Khaled", text)
+                reply = ask_claude(text)
+                add_history("Shoumar", reply)
+            send_reply(reply, not text.startswith("/"))
+        run_due_checkins()
+        maybe_tidy()
+    except Exception as e:
+        print("error:", e, flush=True)
+        time.sleep(5)

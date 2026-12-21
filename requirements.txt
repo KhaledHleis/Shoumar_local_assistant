@@ -1,0 +1,4 @@
+google-api-python-client==2.204.1
+google-auth==2.63.7
+kokoro-onnx==0.6.1
+soundfile==0.14.0

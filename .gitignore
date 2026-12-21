@@ -1,0 +1,28 @@
+# Secrets
+.env
+google-key.json
+
+# Virtual environments
+venv*/
+.venv/
+__pycache__/
+*.pyc
+
+# Large model files (download separately)
+*.onnx
+voices-v1.0.bin
+
+# Generated audio
+*.wav
+
+# Runtime state
+history.json
+checkins.json
+reminded.json
+
+# Personal data
+vault/
+
+# Editor
+.vscode/
+*.bak

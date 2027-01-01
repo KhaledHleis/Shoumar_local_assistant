@@ -60,11 +60,24 @@ def token():
 
 
 def public_host():
-    """This machine's Tailscale name, which is also its Funnel address."""
+    """This machine's Tailscale name, which is also its Funnel address. Right after a boot Tailscale
+    has no name yet, so the last known one is kept in a file. Raises LookupError rather than return
+    nothing: a feed without a host would send the podcast app to addresses that don't exist."""
     if os.environ.get("PODCAST_HOST"):
         return os.environ["PODCAST_HOST"]
-    out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10).stdout
-    return json.loads(out)["Self"]["DNSName"].rstrip(".")
+    saved = MEDIA / "host"
+    last = saved.read_text().strip() if saved.exists() else ""
+    try:
+        out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10).stdout
+        name = (json.loads(out)["Self"]["DNSName"] or "").rstrip(".")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        name = ""
+    if "." in name and name != last:
+        write_atomic(saved, name.encode())
+    name = name if "." in name else last
+    if not name:
+        raise LookupError("Tailscale has no name for this machine yet")
+    return name
 
 
 def episodes(show):
@@ -170,7 +183,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if show not in shows():
             return self.answer(404)
         if name == "feed.xml":
-            return self.answer(200, feed_xml(show, self.server.base), "application/rss+xml; charset=utf-8")
+            try:
+                base = f"https://{public_host()}/{self.server.token}"
+            except LookupError:
+                return self.answer(503, b"not ready yet", "text/plain")
+            return self.answer(200, feed_xml(show, base), "application/rss+xml; charset=utf-8")
         # only files that are listed, so no path from the request ever reaches the disk unchecked
         if name == "cover.png":
             return self.send_file(MEDIA / show / name, "image/png")
@@ -227,7 +244,6 @@ def serve():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     server.daemon_threads = True
     server.token = token()
-    server.base = f"https://{public_host()}/{server.token}"
     print(f"feed server on 127.0.0.1:{PORT}", flush=True)
     server.serve_forever()
 

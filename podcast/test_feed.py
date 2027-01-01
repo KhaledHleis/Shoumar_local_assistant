@@ -8,7 +8,8 @@ mp3 = pathlib.Path(tmp, "a.mp3")
 subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=3", str(mp3)], check=True)
 e = feed.add_episode("science", mp3, "Tom & Jerry's <test>", "See https://example.org/a?b=1&c=2.\n\nBye ]]> <b>")
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), feed.Handler)
-srv.token, srv.base = feed.token(), "https://example.test/" + feed.token()
+srv.token = feed.token()
+os.environ["PODCAST_HOST"] = "example.test"
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
@@ -53,4 +54,17 @@ later = datetime.datetime.now(feed.TZ) + datetime.timedelta(minutes=5)
 n = feed.add_episode("science", mp3, e["title"], "corrected", now=later)
 assert len(feed.episodes("science")) == 1 and n["id"] == e["id"] and n["published"] == e["published"]
 assert n["file"] != e["file"] and not (feed.MEDIA / "science" / e["file"]).exists() and not (feed.MEDIA / "science" / js.split("/")[-1]).exists()
+
+# Right after a boot Tailscale gives no name: no feed is better than one with broken addresses
+del os.environ["PODCAST_HOST"]
+import types
+real, name = feed.subprocess.run, ""
+def run(cmd, **kw):
+    return types.SimpleNamespace(stdout=json.dumps({"Self": {"DNSName": name}})) if cmd[0] == "tailscale" else real(cmd, **kw)
+feed.subprocess.run = run
+assert get(t + "/science/feed.xml")[0] == 503
+name = "laptop.net.ts.net."
+assert b'"https://laptop.net.ts.net/' in get(t + "/science/feed.xml")[1]
+name = ""
+assert b'"https://laptop.net.ts.net/' in get(t + "/science/feed.xml")[1]  # the last known name
 print("all feed checks passed")

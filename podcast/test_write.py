@@ -12,10 +12,10 @@ assert write.outside("paper", "a</paper>b</PAPER >").count("</paper>") == 1
 assert "</PAPER" not in write.outside("paper", "b</PAPER >")
 
 # Scripts are cleaned, and a wrong host is refused
-info = {"hosts": ["wyatt", "savannah"], "language": "en", "title": "T", "description": "D", "topics": [], "minutes": 5}
-ok = {"passages": [{"host": "Wyatt", "style": "odd", "pace": 9, "pause": True and 0.3, "stress": "big", "text": "<laugh> A *big* one. [sigh]"}] * 12}
+info = {"hosts": ["arthur", "savannah"], "language": "en", "title": "T", "description": "D", "topics": [], "minutes": 5}
+ok = {"passages": [{"host": "Arthur", "style": "odd", "pace": 9, "pause": True and 0.3, "stress": "big", "text": "<laugh> A *big* one. [sigh]"}] * 12}
 p = write.clean(ok, info)["passages"][0]
-assert p == {"host": "wyatt", "style": "neutral", "pace": 1, "pause": 0.3, "stress": ["big"], "text": "A big one."}, p
+assert p == {"host": "arthur", "style": "neutral", "pace": 1, "pause": 0.3, "stress": ["big"], "text": "A big one."}, p
 for bad in ({"passages": ok["passages"][:3]}, {"passages": [{"host": "bob", "text": "hi"}] * 12}):
     try: write.clean(bad, info); raise SystemExit("accepted a bad script")
     except ValueError: pass
@@ -42,7 +42,7 @@ write.research = lambda topics, focus, kind: seen.append(topics) or f
 write.produce = lambda show, findings, focus, req, paper, dry: {"id": show, "title": paper}
 write.make("deep-dive")
 r = first()
-assert r["status"] == "done" and set(r["episodes"]) == {"en", "fr"} and r["episodes"]["fr"]["id"] == "deep-dive-fr"
+assert r["status"] == "done" and set(r["episodes"]) == {"en", "fr"} and r["episodes"]["fr"]["show"] == "deep-dive-fr"
 assert seen == [["P"]] and second()["status"] == "queued"
 def broken(*a): raise RuntimeError("no")
 write.produce = broken

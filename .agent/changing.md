@@ -28,6 +28,12 @@ Prompt changes need a try with the real `claude` CLI: leave `ask_claude` in plac
 messages, then look at the stored state. The chat model is small, so check that it picks the right
 action, not only that the reply sounds right.
 
+## Heavy work
+
+Use the laptop's GPU for model work whenever it can take it (GeForce MX130, 2 GB, Maxwell, so CUDA
+12 and `sm_50`; no CUDA 13). Keep a CPU path, because the card is small and a driver update stops
+some tools until the next restart. Measure both: the GPU is not always faster than the 8 CPU threads.
+
 ## Traps
 
 - `ACTIONS` is not an f-string: it contains literal JSON braces, and `MINUTES_HERE` is replaced

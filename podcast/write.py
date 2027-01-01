@@ -1,6 +1,7 @@
 """Research, write, voice and publish an episode. See podcast/README.md.
 
 python3 write.py science|french|deep-dive [--dry]     --dry stops after the script
+python3 write.py publish <saved script>               voice and publish a script made with --dry
 
 Who may see what: the model that searches the web gets topics only, never emails or the vault. The
 models that read emails, papers, web findings or the vault have no tools at all.
@@ -14,7 +15,8 @@ RESEARCHER = os.environ.get("PODCAST_RESEARCHER", "sonnet")
 WRITER = os.environ.get("PODCAST_WRITER", "opus")
 SPEED = {"en": 160, "fr": 120}  # words per minute, pauses included
 REQUESTS = feed.VAULT / "requests"
-CREDIT = "Voices: Zonos3-Mini. French voices made from CML-TTS recordings (CC BY 4.0) and Kokoro."
+CREDIT = {"en": "Voices: Zonos3-Mini. Arthur's voice is made from the VCTK corpus (CC BY 4.0).",
+          "fr": "Voix : Zonos3-Mini. Voices made from CML-TTS recordings (CC BY 4.0) and Kokoro."}
 
 STYLE = """Write for the ear. Two hosts who like each other really talk: short turns, reactions, a question when
 something is unclear, a small joke now and then, a disagreement if there is one. One explains, the
@@ -116,6 +118,14 @@ def mark(request, **changes):
     path = REQUESTS / request["id"] / "request.json"
     r = {**json.loads(path.read_text(encoding="utf-8")), **changes}
     feed.write_atomic(path, json.dumps(r, indent=2, ensure_ascii=False).encode())
+
+
+def record(request_id, language, entry):
+    """Note an episode on its request, which is done once every language is out."""
+    r = json.loads((REQUESTS / request_id / "request.json").read_text(encoding="utf-8"))
+    episodes = {**r.get("episodes", {}), language: {"show": f"{r['show']}-{language}", "title": entry["title"]}}
+    done = set(r.get("languages") or []) <= set(episodes)
+    mark(r, episodes=episodes, status="done" if done else "writing")
 
 
 # ---------- Steps ----------
@@ -269,6 +279,8 @@ def known_sources(script, findings):
 
 def produce(show, findings, focus, request=None, paper="", dry=False):
     info = feed.shows()[show]
+    if (request or {}).get("minutes"):
+        info = {**info, "minutes": request["minutes"]}
     say(f"Writing {show}")
     prompt = script_prompt(show, info, findings, focus, request, paper)
     for attempt in (1, 2):
@@ -284,9 +296,19 @@ def produce(show, findings, focus, request=None, paper="", dry=False):
     say(f"  \"{script['title']}\": {count} words in {len(script['passages'])} passages")
     stamp = f"{datetime.datetime.now(feed.TZ):%Y%m%d-%H%M%S}-{show}"
     feed.write_atomic(feed.MEDIA / "scripts" / f"{stamp}.json",
-                      json.dumps({**script, "findings": findings}, indent=1, ensure_ascii=False).encode())
-    if dry:
-        return script
+                      json.dumps({**script, "show": show, "request": (request or {}).get("id"), "findings": findings}, indent=1, ensure_ascii=False).encode())
+    return script if dry else publish(show, script, findings)
+
+
+def publish(show, script, findings):
+    """Voice a script and add it to its feed. Waits for its turn: one episode takes the whole processor."""
+    with open(feed.MEDIA / ".voicing", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return voice_and_add(show, script, findings)
+
+
+def voice_and_add(show, script, findings):
+    info = feed.shows()[show]
     with tempfile.TemporaryDirectory() as tmp:
         mp3 = pathlib.Path(tmp, "episode.mp3")
         result = voice.render(script, mp3, log=lambda line: say(line) if "heard:" in line else None)
@@ -296,7 +318,7 @@ def produce(show, findings, focus, request=None, paper="", dry=False):
         if len(lost) > max(2, len(script["passages"]) // 20):
             raise RuntimeError(f"{len(lost)} passages could not be spoken, so the episode is not published")
         sources = "\n".join(f"{t}: {u}" for t, u in known_sources(script, findings))
-        notes = f"{script['summary']}\n\nSources\n{sources or '(the paper you sent)'}\n\n{CREDIT}"
+        notes = f"{script['summary']}\n\nSources\n{sources or '(the paper you sent)'}\n\n{CREDIT[info['language']]}"
         entry = feed.add_episode(show, mp3, str(script["title"])[:150], notes, result["segments"])
     append("memory.md", f"- {entry['published'][:10]} {show} \"{entry['title']}\": {script.get('covered', '')}")
     for word in script.get("words_taught") or [] if info["language"] == "fr" else []:
@@ -321,8 +343,7 @@ def make(show, dry=False):
         text = REQUESTS / request["id"] / "paper.txt"
         paper = text.read_text(encoding="utf-8") if text.exists() else ""
         topics, focus = [papers.one_line(request.get("title", ""), 150)], ""
-        if not dry:
-            mark(request, status="writing")
+        mark(request, status="writing")
     else:
         topics, focus = choose(show, feed.shows()["deep-dive-en"], [])
     try:
@@ -331,25 +352,24 @@ def make(show, dry=False):
         for language in (request or {}).get("languages") or ["en", "fr"]:
             made[language] = produce(f"deep-dive-{language}", findings, focus, request, paper, dry)
             if request and not dry:
-                mark(request, episodes={l: {"show": f"deep-dive-{l}", "id": e["id"], "title": e["title"]}
-                                        for l, e in made.items()})
-        if request and not dry:
-            mark(request, status="done")
+                record(request["id"], language, made[language])
         return list(made.values())
     except Exception as e:
-        if request and not dry:
+        if request:
             mark(request, status="failed", error=str(e)[:300])
         raise
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2 or sys.argv[1] not in ("science", "french", "deep-dive"):
+    if len(sys.argv) < 2 or sys.argv[1] not in ("science", "french", "deep-dive", "publish"):
         sys.exit(__doc__)
     feed.MEDIA.mkdir(exist_ok=True)
-    with open(feed.MEDIA / ".writing", "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one episode at a time: it takes the whole CPU
-        except BlockingIOError:
-            sys.exit("another episode is being made")
-        for made in make(sys.argv[1], "--dry" in sys.argv):
-            say("DONE", made.get("title"))
+    if sys.argv[1] == "publish":
+        saved = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+        done = [publish(saved["show"], saved, saved["findings"])]
+        if saved.get("request"):
+            record(saved["request"], saved["language"], done[0])
+    else:
+        done = make(sys.argv[1], "--dry" in sys.argv)
+    for made in done:
+        say("DONE", made.get("title"))

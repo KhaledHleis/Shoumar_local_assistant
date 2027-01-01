@@ -10,7 +10,10 @@ assert v.score(long, long + " Non.") < v.GOOD  # stray words at the end are neve
 d = v.delivery({"text": "Why today? Today!", "style": "curious", "pace": 9, "stress": ["today", "absent"]}, "en")
 style, stress = d["control_spans"]
 assert d["condition_values"] == {"speaking_rate": 18} and style["controls"]["expressive.expressive"] == 5
-assert (style["start"], style["end"], stress["start"], stress["end"]) == (0, 9, 4, 9)
+assert (style["start"], style["end"], stress["start"], stress["end"]) == (0, 4, 4, 9)  # no overlap
+assert stress["controls"]["mood.arousal"] == 2 and stress["controls"]["expressive.expressive"] == 5
+spans = v.delivery({"text": "One two three four", "stress": ["four", "one"]}, "en")["control_spans"]
+assert [(s["start"], s["end"]) for s in spans] == [(0, 3), (3, 10), (14, 18)]
 assert v.delivery({"text": "abcd", "style": "warm"}, "fr", 0.5)["control_spans"][0]["controls"]["mood.valence"] == 1
 assert v.delivery({"text": "a", "stress": ["a"]}, "fr", 0) == {"condition_values": {"speaking_rate": 12}}
 assert "delivery.conversational" not in v.delivery({"text": "a", "style": "serious"}, "en")["control_spans"][0]["controls"]

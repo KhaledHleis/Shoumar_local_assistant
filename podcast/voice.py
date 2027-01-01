@@ -2,7 +2,7 @@
 
 python3 voice.py <script.json> <out.mp3> [--plain]
 
-Script: {"language": "en", "passages": [{"host": "wyatt", "text": "...", "style": "curious",
+Script: {"language": "en", "passages": [{"host": "arthur", "text": "...", "style": "curious",
          "pace": -1..1, "stress": ["word"], "pause": seconds after it}, ...]}
 Only host and text are required.
 """
@@ -14,20 +14,13 @@ ZONOS = KIT / "z3/src/servers/ggml/build/zonos3-server"
 LLAMA = KIT / "llama/llama-b13880/llama-server"
 THREADS = os.environ.get("PODCAST_THREADS", "4")
 
-# Reference clip of each host. French hosts "paul" and "hugo" are voices D and E of the voice test.
+# Reference clip of each host, all chosen by the listener except claire. French hosts "paul" and "hugo" are voices D and E of the voice test.
 HOSTS = {
-    "wyatt": "z3/src/assets/default_voices/English/Wyatt_en-American_M_1",
+    "arthur": "refs_en/raw/p273_023_enhanced",
     "savannah": "z3/src/assets/default_voices/English/Savannah_en-American_F_1",
-    "rupert": "z3/src/assets/default_voices/English/Rupert_en-British_M_1",
-    "imogen": "z3/src/assets/default_voices/English/Imogen_en-British_F_1",
     "paul": "refs/4937_3731_000004-0001_enhanced",
     "hugo": "refs/1770_1028_000036-0002_enhanced",
     "claire": "ref_short",
-    "lake": "refs_en/raw/Lake_enhanced",
-    "wizard": "refs_en/raw/ClassicWizard_enhanced",
-    "p273": "refs_en/raw/p273_023_enhanced",
-    "p260": "refs_en/raw/p260_023_enhanced",
-    "jett": "z3/src/assets/default_voices/English/Jett_en-energetic_M_1",
 }
 
 # Doses stay inside the "safe" ranges of Zonos's own studio (assets/steering/studio_bundle_*.json), and
@@ -120,12 +113,20 @@ def delivery(passage, language, strength=1.0):
     strength *= HOST_STYLE.get(passage.get("host"), 1)
     if strength:
         doses = {k: v * strength for k, v in {**BASE, **STYLES[passage.get("style", "neutral")]}.items() if v}
-        spans.append({"start": 0, "end": max(1, round(len(text) * STYLE_PART)), "controls": doses})
-        for word in passage.get("stress", []):
-            m = re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text, re.I)
-            if m:
-                spans.append({"start": m.start(), "end": m.end(),
-                              "controls": {"emphasis_nv_nodur.emphasis": 4 * strength, "mood.arousal": strength}})
+        end, at = max(1, round(len(text) * STYLE_PART)), 0
+        words = (re.search(rf"(?<!\w){re.escape(w)}(?!\w)", text, re.I) for w in passage.get("stress", []))
+        for m in sorted(filter(None, words), key=lambda m: m.start()):  # the server refuses overlapping spans
+            if m.start() < at:
+                continue
+            if at < min(m.start(), end):
+                spans.append({"start": at, "end": min(m.start(), end), "controls": doses})
+            inside = doses if m.start() < end else {}
+            spans.append({"start": m.start(), "end": m.end(), "controls":
+                          {**inside, "emphasis_nv_nodur.emphasis": 4 * strength,
+                           "mood.arousal": inside.get("mood.arousal", 0) + strength}})
+            at = m.end()
+        if at < end:
+            spans.append({"start": at, "end": end, "controls": doses})
     pace = max(-1.0, min(1.0, float(passage.get("pace", 0))))
     body = {"condition_values": {"speaking_rate": round(RATE[language] * (1 + 0.2 * pace), 1)}}
     return {**body, "control_spans": spans} if spans else body

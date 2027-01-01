@@ -50,7 +50,9 @@ To change it, delete `podcast_media/secret`, restart the service and subscribe a
 
 Keep that split: a model that has read a stranger's text together with private notes must never have
 web access. Scripts and findings are kept in `podcast_media/scripts/`. `PODCAST_WRITER` (default
-`opus`) and `PODCAST_RESEARCHER` (default `sonnet`) choose the models. Only one episode is made at a time.
+`opus`) and `PODCAST_RESEARCHER` (default `sonnet`) choose the models. Episodes are voiced one at a time.
+`python3 podcast/write.py publish <script>` voices a script made with `--dry`. A request can carry
+`minutes` to change the length of its episodes.
 
 ## Voices
 
@@ -68,7 +70,9 @@ comes out right is left out and reported. Both models run only while an episode 
   `~/.cache/shoumar-tts` (`PODCAST_VOICES`).
 - Tags such as `<laugh/>` are read aloud as words. Write reactions as words instead.
 - Long passages are cut between sentences, because long texts also get stray words at the end.
-- `paul`, `hugo` are cloned from CML-TTS recordings (CC BY 4.0), so French episodes need a credit.
+- `paul` and `hugo` are cloned from CML-TTS recordings and `arthur` from VCTK (both CC BY 4.0), so their
+  episodes need the credit that `write.py` adds.
+- A cloned voice only speaks the language of its clip: the French ones are garbled in English.
 
 ## Transcripts
 

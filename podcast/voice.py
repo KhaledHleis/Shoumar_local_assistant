@@ -18,9 +18,16 @@ THREADS = os.environ.get("PODCAST_THREADS", "4")
 HOSTS = {
     "wyatt": "z3/src/assets/default_voices/English/Wyatt_en-American_M_1",
     "savannah": "z3/src/assets/default_voices/English/Savannah_en-American_F_1",
+    "rupert": "z3/src/assets/default_voices/English/Rupert_en-British_M_1",
+    "imogen": "z3/src/assets/default_voices/English/Imogen_en-British_F_1",
     "paul": "refs/4937_3731_000004-0001_enhanced",
     "hugo": "refs/1770_1028_000036-0002_enhanced",
     "claire": "ref_short",
+    "lake": "refs_en/raw/Lake_enhanced",
+    "wizard": "refs_en/raw/ClassicWizard_enhanced",
+    "p273": "refs_en/raw/p273_023_enhanced",
+    "p260": "refs_en/raw/p260_023_enhanced",
+    "jett": "z3/src/assets/default_voices/English/Jett_en-energetic_M_1",
 }
 
 # Doses stay inside the "safe" ranges of Zonos's own studio (assets/steering/studio_bundle_*.json), and
@@ -37,6 +44,8 @@ STYLES = {
     "calm": {"emotions.serene": 3, "expressive.expressive": 1},
     "serious": {"mood.valence": -1, "mood.dominance": 2, "expressive.expressive": 1, "delivery.conversational": 0},
 }
+# Hosts who sound best close to their plain voice get only this part of the style.
+HOST_STYLE = {"savannah": 0.25}
 # Characters per second asked of the model. Always send one: without it, short lines of the cloned
 # French voices run on into made-up words.
 RATE = {"en": 15, "fr": 12}
@@ -108,6 +117,7 @@ def score(text, got):
 def delivery(passage, language, strength=1.0):
     """The part of a Zonos request that sets how a passage is spoken."""
     text, spans = passage["text"], []
+    strength *= HOST_STYLE.get(passage.get("host"), 1)
     if strength:
         doses = {k: v * strength for k, v in {**BASE, **STYLES[passage.get("style", "neutral")]}.items() if v}
         spans.append({"start": 0, "end": max(1, round(len(text) * STYLE_PART)), "controls": doses})

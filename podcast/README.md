@@ -5,6 +5,7 @@ Makes Shoumar's podcasts and serves them to a podcast app. Runs beside `bot.py`,
 | File | Role |
 |---|---|
 | `feed.py` | Shows, episodes, and the web server that gives the private feeds |
+| `write.py` | Chooses a subject, researches it, writes the script, then voices and publishes it |
 | `voice.py` | Turns a list of passages into one mp3, each passage with its own delivery |
 | `newsletters.py` | Reads the newsletter mailbox, read-only |
 | `covers.py` | Draws a cover for shows that have none |
@@ -15,6 +16,11 @@ Makes Shoumar's podcasts and serves them to a podcast app. Runs beside `bot.py`,
 
 - `vault/podcast/shows.json`: title, language, description and topics of each show. Created from
   `DEFAULT_SHOWS` on first use; edit this copy, not the code.
+- `vault/podcast/style.md`: how the hosts talk, and `french.md`: the learner's level and the words already
+  taught. Both are created on first use and can be edited.
+- `vault/podcast/memory.md`: what was covered and what the listener thought of it.
+- `vault/podcast/requests/<id>/`: episodes asked for through Shoumar. `request.json` goes from
+  `queued` to `writing`, then `done` or `failed`.
 - `podcast_media/` (not tracked): one folder per show with the mp3 files, `episodes.json` and
   `cover.png`, and `secret`, the long random part of every feed address.
 
@@ -29,6 +35,22 @@ To change it, delete `podcast_media/secret`, restart the service and subscribe a
     systemctl --user daemon-reload && systemctl --user enable --now shoumar-podcast
     sudo tailscale funnel --bg 8088        # once; "sudo tailscale funnel reset" takes it offline
     python3 podcast/feed.py links          # the addresses for the podcast app
+
+## Writing an episode
+
+    set -a; . ./.env; set +a
+    python3 podcast/write.py science          # or french, or deep-dive (English and French)
+    python3 podcast/write.py science --dry    # stop after the script
+
+1. Choose topics from the newsletters, the vault and the listener's requests. No tools.
+2. Research them on the web. This step gets the topics only, never an email or a note.
+3. Write the script from the findings, the vault, the style and the podcast memory. No tools.
+4. Check the script against the findings with a second model and correct it.
+5. Voice it and publish it with its sources and transcript. If too many passages fail, nothing is published.
+
+Keep that split: a model that has read a stranger's text together with private notes must never have
+web access. Scripts and findings are kept in `podcast_media/scripts/`. `PODCAST_WRITER` (default
+`opus`) and `PODCAST_RESEARCHER` (default `sonnet`) choose the models. Only one episode is made at a time.
 
 ## Voices
 

@@ -80,7 +80,8 @@ def parse(raw):
     return {"id": str(msg.get("Message-ID", "")).strip(), "from": name or addr, "address": addr,
             "subject": " ".join(str(msg.get("Subject", "")).split()), "date": date, "text": body_text(msg),
             # bulk mail must carry one of these, and security codes and personal mail don't
-            "newsletter": bool(msg.get("List-Unsubscribe") or msg.get("List-Id"))}
+            "newsletter": bool(msg.get("List-Unsubscribe") or msg.get("List-Id")
+                               or addr.lower().endswith("@arxiv.org"))}  # its daily lists have no such header
 
 
 def connect():

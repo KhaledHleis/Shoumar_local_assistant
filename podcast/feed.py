@@ -20,13 +20,18 @@ DEFAULT_SHOWS = {
     "science": {"title": "Signal & Noise", "language": "en",
         "description": "Technical news in AI, audio and speech, embedded systems and signal processing.",
         "topics": ["technical AI news", "audio processing", "speech processing",
-                   "embedded systems", "interesting signal processing concepts"]},
+                   "embedded systems", "interesting signal processing concepts"],
+        "hosts": ["wyatt", "savannah"], "minutes": 12},
     "french": {"title": "Le français, doucement", "language": "fr",
-        "description": "Apprendre le français, à un rythme lent, pour un niveau intermédiaire.", "topics": []},
+        "description": "Apprendre le français, à un rythme lent, pour un niveau intermédiaire.",
+        "topics": ["everyday life in France", "French culture and habits", "useful expressions"],
+        "hosts": ["paul", "claire"], "minutes": 8},
     "deep-dive-en": {"title": "Deep Dive", "language": "en",
-        "description": "One paper or concept, explained slowly and in depth.", "topics": []},
+        "description": "One paper or concept, explained slowly and in depth.",
+        "topics": [], "hosts": ["rupert", "imogen"], "minutes": 22},
     "deep-dive-fr": {"title": "Plongée", "language": "fr",
-        "description": "Un article ou un concept, expliqué lentement et en détail.", "topics": []},
+        "description": "Un article ou un concept, expliqué lentement et en détail.",
+        "topics": [], "hosts": ["hugo", "claire"], "minutes": 22},
 }
 
 

@@ -4,7 +4,7 @@ Read this first; it should save you from reading `bot.py` in full. If the code a
 disagree, the code is right: fix the docs in the same change.
 
 - `README.md` (this file): what it is, how it runs, hard rules
-- `architecture.md`: control flow, every section of `bot.py`, actions, data formats
+- `architecture.md`: control flow, every section of `bot.py`, `papers.py`, actions, data formats
 - `changing.md`: recipes for common changes, how to test, known traps
 
 ## What it is
@@ -23,6 +23,8 @@ whole context is rebuilt into one prompt, and the model answers with one JSON ob
 | Path | Role |
 |---|---|
 | `bot.py` | The whole bot, one file, runs on import |
+| `papers.py` | Fetches papers and queues them for the podcast. Safe to import |
+| `test_papers.py` | Tests of `papers.py` and the bot's episode actions, no network. Run it directly |
 | `morning_jazz.sh` | Standalone: plays a radio stream with a fade-in. Not called by `bot.py` |
 | `test_cal.py` | Manual check of calendar access. **Creates a real event** |
 | `try_voice.py` | Manual: writes sample WAVs of some voices |

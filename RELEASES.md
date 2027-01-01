@@ -3,6 +3,10 @@
 Every version of Shoumar, newest first. Shoumar reads this file to say which version it runs and what
 is new. How to add a version: `.agent/changing.md`, "Release notes".
 
+## 1.7 (2027-01-01): Your name said right
+- The podcast hosts say your full name the way you chose, in English and in French, in every new episode.
+- Shoumar's own voice says it right too, in voice messages and through the speakers.
+
 ## 1.6 (2027-01-01): Release notes
 - Shoumar has version numbers and release notes now. Ask "which version are you?" or "what's new?", or ask about an older version.
 - /version shows the version, since when it has been running, and what it brought.

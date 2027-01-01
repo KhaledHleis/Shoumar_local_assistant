@@ -287,8 +287,11 @@ def try_takes(tts, asr, passage, language, plain, log):
             "speaker_embedding_base64": fingerprint(tts, passage["host"])}
     say = names(language)
     sounds = {**passage, "text": named(passage["text"], say)}
+    tries = [(0, ""), (0, " ...")] * 3 if plain else TRIES
+    if sounds["text"] != passage["text"]:
+        tries = tries * 3  # a foreign name comes out right less often
     best, best_rank = (-1, b"", ""), -9
-    for n, (strength, after) in enumerate([(0, ""), (0, " ...")] * 3 if plain else TRIES):
+    for n, (strength, after) in enumerate(tries):
         t = time.time()
         wav = post(tts, "/v2/generate", {**body, "text": sounds["text"] + after,
                                          **delivery(sounds, language, strength), "seed": 7 + n})

@@ -1,0 +1,9 @@
+[Unit]
+Description=Look every ten minutes for podcast episodes to make
+
+[Timer]
+OnCalendar=*:0/10
+OnBootSec=3min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Make the podcast episodes that are due
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/shoumar
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash -c '. ./.env && exec python3 podcast/write.py due'
+Nice=10
+TimeoutStartSec=4h

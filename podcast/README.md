@@ -21,6 +21,9 @@ Makes Shoumar's podcasts and serves them to a podcast app. Runs beside `bot.py`,
 - `vault/podcast/memory.md`: what was covered and what the listener thought of it.
 - `vault/podcast/requests/<id>/`: episodes asked for through Shoumar. `request.json` goes from
   `queued` to `writing`, then `done` or `failed`.
+- `vault/podcast/schedule.json`: `{show: {days, time, since}}`, set by chat. `time` is when the episode
+  should be out. A show that isn't in it gets no automatic episodes, and its requests are made at once.
+- `vault/podcast/news/`: what the writer wants Shoumar to tell, one file each. Shoumar deletes them.
 - `podcast_media/` (not tracked): one folder per show with the mp3 files, `episodes.json` and
   `cover.png`, and `secret`, the long random part of every feed address.
 
@@ -53,6 +56,16 @@ web access. Scripts and findings are kept in `podcast_media/scripts/`. `PODCAST_
 `opus`) and `PODCAST_RESEARCHER` (default `sonnet`) choose the models. Episodes are voiced one at a time.
 `python3 podcast/write.py publish <script>` voices a script made with `--dry`. A request can carry
 `minutes` to change the length of its episodes.
+
+## The timer
+
+`write.py due` runs every ten minutes (`shoumar-podcast-writer.timer`) and usually has nothing to do.
+It starts a scheduled episode 75 minutes early, tries a failed one again after 40 minutes, and takes
+up what a restart interrupted. A slot missed by more than 20 hours is skipped.
+
+    cp podcast/shoumar-podcast-writer.* ~/.config/systemd/user/
+    systemctl --user daemon-reload && systemctl --user enable --now shoumar-podcast-writer.timer
+    journalctl --user -u shoumar-podcast-writer      # what it did
 
 ## Voices
 

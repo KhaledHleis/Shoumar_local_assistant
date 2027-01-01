@@ -13,8 +13,8 @@
 
 ## Testing
 
-`test_papers.py` covers episode requests and loads `bot.py` the way described below. There is no
-other test suite, and importing `bot.py` starts the bot. To test safely:
+`test_papers.py` and `test_podcast_chat.py` cover episode requests and the podcasts, and load `bot.py`
+the way described below. `podcast/test_*.py` cover the writer. There is no other test suite, and importing `bot.py` starts the bot. To test safely:
 
 1. In a temp folder, set dummy `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID=1`, `GOOGLE_CALENDAR_ID`, and
    `SHOUMAR_DATA` to an empty temp folder.

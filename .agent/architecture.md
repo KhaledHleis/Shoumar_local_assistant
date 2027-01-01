@@ -6,7 +6,7 @@ function names below (no line numbers here, they go stale).
 ## Threads and main loop
 
 - **Main thread**: endless loop of Telegram long polling (`getUpdates`, 50 s timeout). After each
-  poll it runs `run_due_checkins()` then `maybe_tidy()`. So replies, check-ins and tidy-up never
+  poll it runs `run_podcast_news()`, `run_due_checkins()` then `maybe_tidy()`. So replies, check-ins and tidy-up never
   overlap, and a check-in may go out up to about 50 s late.
 - **Reminder thread** (`reminder_loop`): every 60 s, no model involved. Announces timed events
   `REMIND_MIN` minutes ahead and all-day events from 08:00. Adds the grocery list if the title
@@ -53,6 +53,7 @@ action results are not shown, and an empty reply returns `None` (nothing is sent
 | `add_idea`, `update_idea`, `delete_idea` | See Ideas |
 | `schedule_checkin`, `update_checkin`, `cancel_checkin` | See Check-ins |
 | `request_episode`, `update_episode`, `cancel_episode` | See Episode requests |
+| `suggest_episode`, `update_show`, `episode_feedback` | See Podcasts |
 | `say` | Kokoro speech on the speakers through `aplay`, blocking |
 
 ## Data (`DATA_DIR`, default `vault/`)
@@ -115,6 +116,20 @@ created, pages, words, sha256}`.
 - `status` starts as `queued`. Shoumar edits or cancels (moves to `trash/`) only queued requests;
   from then on the file belongs to the writer, which sets `writing`, then `done` or `failed`.
 - Replace `request.json` whole (`papers.save_request`); names starting with `.` are unfinished.
+
+## Podcasts
+
+`podcast_chat.py` holds everything about the podcasts that needs no Telegram or model; `bot.py` has thin
+handlers. The writer (`podcast/write.py`, see `podcast/README.md`) is a separate program started by a
+timer, and the two share only files in `vault/podcast/`.
+
+- `suggest_episode` adds a request with `kind: "topic"` and no paper. `now: true` on any request makes it
+  skip the schedule.
+- `update_show` edits `shows.json` (topics, minutes, pace) and `schedule.json` (days, time).
+- `episode_feedback` appends an `OPINION` line to `vault/podcast/memory.md`, which the writer reads.
+- `run_podcast_news` sends what the writer left in `vault/podcast/news/`, outside quiet hours, without the
+  model. For a new episode, `ask_later` adds a check-in for the next evening (`podcast: true`), one for
+  all episodes of that day.
 
 ## Check-ins
 

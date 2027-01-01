@@ -1,15 +1,16 @@
 """Research, write, voice and publish an episode. See podcast/README.md.
 
 python3 write.py science|french|deep-dive [--dry]     --dry stops after the script
+python3 write.py due                                  make what is scheduled or asked for; a timer runs this
 python3 write.py publish <saved script>               voice and publish a script made with --dry
 
 Who may see what: the model that searches the web gets topics only, never emails or the vault. The
 models that read emails, papers, web findings or the vault have no tools at all.
 """
-import datetime, fcntl, json, os, pathlib, re, subprocess, sys, tempfile
+import datetime, fcntl, json, os, pathlib, re, subprocess, sys, tempfile, uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-import feed, newsletters, papers, voice
+import feed, newsletters, papers, podcast_chat, voice
 
 RESEARCHER = os.environ.get("PODCAST_RESEARCHER", "sonnet")
 WRITER = os.environ.get("PODCAST_WRITER", "opus")
@@ -65,14 +66,14 @@ def ask_json(prompt, *args, **kw):
 def note(name, default=""):
     path = feed.VAULT / name
     if not path.exists():
-        feed.write_atomic(path, default.encode())
+        feed.write_atomic(path, (default.rstrip() + "\n").encode())
     return path.read_text(encoding="utf-8").strip()
 
 
 def append(name, line):
     note(name)
-    path = feed.VAULT / name
-    feed.write_atomic(path, (path.read_text(encoding="utf-8").rstrip() + "\n" + line + "\n").encode())
+    with open(feed.VAULT / name, "a", encoding="utf-8") as f:  # Shoumar appends to memory.md too
+        f.write(line + "\n")
 
 
 def outside(tag, text):
@@ -111,7 +112,7 @@ def waiting(show):
             continue
         if r.get("status") == "queued" and r.get("show") == show:
             found.append(r)
-    return found
+    return sorted(found, key=lambda r: not r.get("now"))  # what the listener wants right away comes first
 
 
 def mark(request, **changes):
@@ -310,8 +311,17 @@ def publish(show, script, findings):
         return voice_and_add(show, script, findings)
 
 
+def news(**item):
+    """Leave something for Shoumar to tell."""
+    feed.write_atomic(feed.VAULT / "news" / f"{datetime.datetime.now(feed.TZ):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}.json",
+                      json.dumps(item, ensure_ascii=False).encode())
+
+
 def voice_and_add(show, script, findings):
     info = feed.shows()[show]
+    pace = float(info.get("pace") or 0)
+    script = {**script, "passages": [{**p, "pace": max(-1, min(1, p.get("pace", 0) + pace))} if pace else p
+                                     for p in script["passages"]]}
     with tempfile.TemporaryDirectory() as tmp:
         mp3 = pathlib.Path(tmp, "episode.mp3")
         result = voice.render(script, mp3, log=lambda line: say(line) if "heard:" in line else None)
@@ -325,6 +335,8 @@ def voice_and_add(show, script, findings):
         entry = feed.add_episode(show, mp3, str(script["title"])[:150], notes, result["segments"])
     if entry.get("replaced"):
         return entry
+    news(id=entry["id"], show=show, show_title=info["title"], title=entry["title"],
+         minutes=max(1, round(entry["seconds"] / 60)), summary=" ".join(str(script["summary"]).split())[:900])
     append("memory.md", f"- {entry['published'][:10]} {show} \"{entry['title']}\": {script.get('covered', '')}")
     for word in script.get("words_taught") or [] if info["language"] == "fr" else []:
         append("french.md", f"- {str(word)[:80]}")
@@ -334,12 +346,21 @@ def voice_and_add(show, script, findings):
 def make(show, dry=False):
     asked = waiting(show)
     if show != "deep-dive":
-        topics, focus = choose(show, feed.shows()[show], asked[:3])
-        say("  topics:", "; ".join(topics), "| focus:", focus)
-        findings = research(topics, focus, show)
-        entry = produce(show, findings, focus, {"note": "; ".join(f"{r['title']} {r.get('note','')}" for r in asked[:3])}
-                        if asked else None, dry=dry)
-        for r in asked[:3] if not dry else []:
+        asked = asked[:1] if asked and asked[0].get("now") else asked[:3]
+        for r in asked if not dry else []:
+            mark(r, status="writing")
+        try:
+            topics, focus = choose(show, feed.shows()[show], asked)
+            say("  topics:", "; ".join(topics), "| focus:", focus)
+            findings = research(topics, focus, show)
+            wish = {"note": "; ".join(f"{r['title']} {r.get('note', '')}" for r in asked),
+                    "minutes": next((r["minutes"] for r in asked if r.get("minutes")), None)} if asked else None
+            entry = produce(show, findings, focus, wish, dry=dry)
+        except Exception as e:
+            for r in asked if not dry else []:
+                mark(r, status="failed", error=str(e)[:300])
+            raise
+        for r in asked if not dry else []:
             mark(r, status="done", episodes={feed.shows()[show]["language"]: {"show": show, "title": entry["title"]}})
         return [entry]
     request = asked[0] if asked else None
@@ -348,13 +369,15 @@ def make(show, dry=False):
         text = REQUESTS / request["id"] / "paper.txt"
         paper = text.read_text(encoding="utf-8") if text.exists() else ""
         topics, focus = [papers.one_line(request.get("title", ""), 150)], ""
-        mark(request, status="writing")
+        mark(request, status="draft" if dry else "writing")
     else:
         topics, focus = choose(show, feed.shows()["deep-dive-en"], [])
     try:
         findings = research(topics, focus, show)
         made = {}
         for language in (request or {}).get("languages") or ["en", "fr"]:
+            if language in (request or {}).get("episodes", {}):  # made before an interruption
+                continue
             made[language] = produce(f"deep-dive-{language}", findings, focus, request, paper, dry)
             if request and not dry:
                 record(request["id"], language, made[language])
@@ -365,8 +388,74 @@ def make(show, dry=False):
         raise
 
 
+# ---------- The timer ----------
+LEAD = datetime.timedelta(minutes=75)  # how long before its time an episode is started
+LATE = datetime.timedelta(hours=20)    # a slot missed by more, because the laptop was off, is skipped
+RETRY = datetime.timedelta(minutes=40)
+
+
+def slot(plan, now):
+    """The latest time of a schedule that should be in the making or out by now, or None."""
+    since = datetime.datetime.fromisoformat(plan["since"])
+    hour, minute = map(int, plan["time"].split(":"))
+    for back in range(-1, 2):
+        at = (now - datetime.timedelta(days=back)).replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if podcast_chat.DAYS[at.weekday()] in plan["days"] and at - LEAD <= now and at > since:
+            return at if now - at < LATE else None
+    return None
+
+
+def due(now=None):
+    """Make every episode whose time has come, then the requests that don't wait for a schedule."""
+    runs_file = feed.MEDIA / "runs.json"
+    runs = podcast_chat.read_json(runs_file, {})
+    plans = podcast_chat.read_json(feed.VAULT / "schedule.json", {})
+    for path in REQUESTS.glob("[!.]*/request.json") if REQUESTS.exists() else []:
+        r = podcast_chat.read_json(path, {})
+        if r.get("status") == "writing":  # nothing else is running, so the last run was interrupted
+            tries = r.get("interrupted", 0) + 1
+            mark({**r, "id": path.parent.name}, interrupted=tries, status="queued" if tries < 3 else "failed")
+    for show in podcast_chat.PROGRAMS:
+        made = False
+        at = slot(plans[show], now or datetime.datetime.now(feed.TZ)) if show in plans else None
+        last = runs.get(show, {})
+        if at:
+            same = last.get("slot") == at.isoformat()
+            tries = last.get("tries", 0) if same else 0
+            waited = not same or datetime.datetime.now(feed.TZ) - datetime.datetime.fromisoformat(last["began"]) > RETRY
+            if not (same and last.get("done")) and tries < 2 and waited:
+                runs[show] = {"slot": at.isoformat(), "tries": tries + 1,
+                              "began": datetime.datetime.now(feed.TZ).isoformat()}
+                feed.write_atomic(runs_file, json.dumps(runs).encode())
+                made = attempt(show, tell=tries == 1)
+                runs[show]["done"] = made
+                feed.write_atomic(runs_file, json.dumps(runs).encode())
+        for _ in range(3):  # a few at a time, so one show can't hold up the others for hours
+            asked = waiting(show)
+            if not asked or (show in plans and not asked[0].get("now")):
+                break
+            attempt(show, tell=True)
+
+
+def attempt(show, tell):
+    asked = waiting(show)
+    try:
+        for entry in make(show):
+            say("DONE", entry["title"])
+        return True
+    except Exception as e:
+        say(f"FAILED {show}: {type(e).__name__}: {e}")
+        for r in asked if not tell else []:  # there is another try later
+            if json.loads((REQUESTS / r["id"] / "request.json").read_text(encoding="utf-8"))["status"] == "failed":
+                mark(r, status="queued", error="")
+        if tell:
+            news(failed=asked[0]["title"] if asked else f"the scheduled {show} episode",
+                 why="The details are in the log: journalctl --user -u shoumar-podcast-writer")
+        return False
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2 or sys.argv[1] not in ("science", "french", "deep-dive", "publish"):
+    if len(sys.argv) < 2 or sys.argv[1] not in ("science", "french", "deep-dive", "publish", "due"):
         sys.exit(__doc__)
     feed.MEDIA.mkdir(exist_ok=True)
     if sys.argv[1] == "publish":
@@ -375,6 +464,11 @@ if __name__ == "__main__":
         if saved.get("request"):
             record(saved["request"], saved["language"], done[0])
     else:
-        done = make(sys.argv[1], "--dry" in sys.argv)
+        with open(feed.MEDIA / ".writing", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit("another episode is being written")
+            done = due() or [] if sys.argv[1] == "due" else make(sys.argv[1], "--dry" in sys.argv)
     for made in done:
         say("DONE", made.get("title"))

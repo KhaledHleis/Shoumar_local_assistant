@@ -7,6 +7,12 @@ assert v.score("Bonjour à tous", "Bonjour à tous. Non.") < v.USABLE
 long = "Franchement, je ne m'attendais pas à cette réponse, et pourtant elle est très simple !"
 assert v.score(long, long + " Non.") < v.GOOD  # stray words at the end are never accepted
 
+assert v.score("It rose from three point one percent to three point eight.", "It rose from 3.1% to 3.8.") == 1
+assert v.score("In twenty twenty-one, a hundred and twenty-three of 384,000.", "In 2021, a 123 of 384000") > v.GOOD
+assert v.score("soixante-quinze pour cent, quatre-vingt-dix et vingt et un", "75%, 90 et 21", "fr") == 1
+assert v.score("mille sept cent quatre-vingt-treize", "1793", "fr") == 1 and v.number(200, "fr") == "deux cent"
+assert v.score("three point one", "3.8") < v.GOOD  # a wrong number is still wrong
+
 d = v.delivery({"text": "Why today? Today!", "style": "curious", "pace": 9, "stress": ["today", "absent"]}, "en")
 style, stress = d["control_spans"]
 assert d["condition_values"] == {"speaking_rate": 18} and style["controls"]["expressive.expressive"] == 5
@@ -21,6 +27,8 @@ assert "delivery.conversational" not in v.delivery({"text": "a", "style": "serio
 cut = v.split_long([{"host": "a", "text": "Un deux trois ! Quatre ? " + "Cinq six sept huit. " * 6, "pause": 1}])
 assert len(cut) == 2 and all(len(p["text"]) <= 110 for p in cut) and [p["pause"] for p in cut] == [0.2, 1]
 assert v.split_long([{"host": "a", "text": "Court."}]) == [{"host": "a", "text": "Court."}]
+
+assert v.usable("And Mimi?", 0.62) and not v.usable("This is a longer passage.", 0.62)
 
 rate = 1000
 pcm = array.array("h", [0] * 500 + [5000] * 200 + [0] * 900).tobytes()

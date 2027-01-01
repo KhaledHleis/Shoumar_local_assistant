@@ -320,6 +320,8 @@ def voice_and_add(show, script, findings):
         sources = "\n".join(f"{t}: {u}" for t, u in known_sources(script, findings))
         notes = f"{script['summary']}\n\nSources\n{sources or '(the paper you sent)'}\n\n{CREDIT[info['language']]}"
         entry = feed.add_episode(show, mp3, str(script["title"])[:150], notes, result["segments"])
+    if entry.get("replaced"):
+        return entry
     append("memory.md", f"- {entry['published'][:10]} {show} \"{entry['title']}\": {script.get('covered', '')}")
     for word in script.get("words_taught") or [] if info["language"] == "fr" else []:
         append("french.md", f"- {str(word)[:80]}")

@@ -80,7 +80,8 @@ def save_transcript(show, name, segments):
 
 
 def add_episode(show, mp3, title, notes, segments=None, now=None):
-    """Copy an mp3 into a show and list it. Returns the episode's entry."""
+    """Copy an mp3 into a show and list it. Returns the episode's entry. An episode of the same show and
+    title is replaced: it keeps its id and date, so the app sees a correction and not a second episode."""
     if show not in shows():
         raise ValueError(f"no show called {show}")
     now = now or datetime.datetime.now(TZ)
@@ -96,8 +97,15 @@ def add_episode(show, mp3, title, notes, segments=None, now=None):
              "bytes": (MEDIA / show / name).stat().st_size}
     if segments:
         save_transcript(show, name, segments)
-    write_atomic(MEDIA / show / "episodes.json",
-                 json.dumps([entry] + episodes(show), indent=2, ensure_ascii=False).encode())
+    before = episodes(show)
+    old = next((e for e in before if e["title"] == title), None)
+    if old:
+        entry.update(id=old["id"], published=old["published"], replaced=True)
+    after = [entry if e is old else e for e in before] if old else [entry] + before
+    write_atomic(MEDIA / show / "episodes.json", json.dumps(after, indent=2, ensure_ascii=False).encode())
+    if old and old["file"] != name:
+        for stale in (old["file"], old["file"].removesuffix(".mp3") + ".json"):
+            (MEDIA / show / stale).unlink(missing_ok=True)
     return entry
 
 

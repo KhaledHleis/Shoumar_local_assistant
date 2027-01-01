@@ -6,7 +6,7 @@ Script: {"language": "en", "passages": [{"host": "arthur", "text": "...", "style
          "pace": -1..1, "stress": ["word"], "pause": seconds after it}, ...]}
 Only host and text are required.
 """
-import array, base64, contextlib, difflib, io, json, os, pathlib, re, socket, subprocess, sys, tempfile, time
+import array, base64, contextlib, difflib, hashlib, io, json, os, pathlib, re, socket, subprocess, sys, tempfile, time
 import unicodedata, urllib.request, wave
 
 KIT = pathlib.Path(os.path.expanduser(os.environ.get("PODCAST_VOICES", "~/.cache/shoumar-tts")))
@@ -47,6 +47,7 @@ STYLE_PART = 0.55
 STRENGTHS = [1, 1, 0.5, 0.5, 0, 0]  # of the style, for each try
 GOOD = 0.95   # the words are right
 USABLE = 0.8  # worse than this after all tries: leave the passage out
+SHORT = (14, 0.5)  # up to so many letters, speech recognition misses names, so ask for less
 
 
 def free_port():
@@ -86,6 +87,47 @@ def post(port, path, body, timeout=600):
         raise RuntimeError(f"{path}: {e.code} {e.read()[:500].decode(errors='replace')}") from None
 
 
+EN = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+      "seventeen eighteen nineteen").split()
+EN_TENS = "x x twenty thirty forty fifty sixty seventy eighty ninety".split()
+FR = ("zéro un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize "
+      "dix-sept dix-huit dix-neuf").split()
+FR_TENS = "x x vingt trente quarante cinquante soixante soixante quatre-vingt quatre-vingt".split()
+
+
+def number(n, language):
+    """A whole number below a billion, in words."""
+    small, tens, hundred = (FR, FR_TENS, "cent") if language == "fr" else (EN, EN_TENS, "hundred")
+    if n < 20:
+        return small[n]
+    if n < 100:
+        t, u = divmod(n, 10)
+        if language == "fr" and t in (7, 9):
+            u += 10
+        link = " et " if language == "fr" and u in (1, 11) and t < 8 else " "
+        return tens[t] + (link + small[u] if u else "")
+    for size, word in ((10**6, "million"), (1000, "mille" if language == "fr" else "thousand"), (100, hundred)):
+        if n >= size:
+            many, rest = divmod(n, size)
+            lead = "" if language == "fr" and many == 1 and size < 10**6 else number(many, language) + " "
+            return lead + word + (" " + number(rest, language) if rest else "")
+
+
+def spoken(text, language):
+    """Digits as words: speech recognition writes "3.1%" for what the script spells out."""
+    percent, point = (" pour cent", "virgule") if language == "fr" else (" percent", "point")
+    text = re.sub(r"(?<=\d)[,\u202f\u00a0 ](?=\d{3}(?!\d))", "", text).replace("%", percent)
+
+    def words(m):
+        whole = m[1]
+        if language == "en" and len(whole) == 4 and "1100" <= whole < "2100" and whole[2:] != "00" and not m[2]:
+            year = [number(int(whole[:2]), "en"), number(int(whole[2:]), "en")]  # mostly years, said in pairs
+            return f" {' '.join(year)} "
+        decimals = f" {point} " + " ".join(number(int(d), language) for d in m[2]) if m[2] else ""
+        return f" {number(int(whole), language)}{decimals} " if len(whole) < 10 else m[0]
+    return re.sub(r"(\d+)(?:[.,](\d+))?", words, text)
+
+
 def letters(s):
     """Lower-case letters and digits only, without accents, so spelling differences count little."""
     s = unicodedata.normalize("NFKD", s.lower().replace("œ", "oe").replace("æ", "ae"))
@@ -99,9 +141,10 @@ def heard(asr, wav):
     return out["choices"][0]["message"]["content"].split("<asr_text>")[-1]
 
 
-def score(text, got):
+def score(text, got, language="en"):
     """1.0 = sounds the same. Extra sounds after the end cost more: that is how this model usually fails."""
-    a, b = letters(text), letters(got)
+    a, b = (letters(spoken(t, language)).replace("and", "") if language == "en" else letters(spoken(t, language))
+            for t in (text, got))  # "a hundred and two" and "a hundred two" are the same number
     match = difflib.SequenceMatcher(None, a, b, autojunk=False)
     last = max((m.b + m.size for m in match.get_matching_blocks() if m.size > 2), default=0)
     return match.ratio() - 0.05 * min(len(b) - last, 10)
@@ -157,7 +200,33 @@ def fingerprint(tts, host):
     return base64.b64encode(saved.read_bytes()).decode()
 
 
+def usable(text, s):
+    return s >= (SHORT[1] if len(letters(text)) <= SHORT[0] else USABLE)
+
+
 def speak(tts, asr, passage, language, plain=False, log=print):
+    """The best take of a passage as (score, wav, what was heard). Takes are kept three days, so an
+    interrupted or corrected episode only has to speak what changed."""
+    takes = KIT / "takes"
+    takes.mkdir(exist_ok=True)
+    key = {k: passage.get(k) for k in ("host", "text", "style", "pace", "stress")}
+    key = hashlib.sha256(json.dumps([key, language, plain, HOSTS[passage["host"]], BASE, STYLES, RATE, HOST_STYLE],
+                                    sort_keys=True).encode()).hexdigest()[:24]
+    for old in takes.glob("*.wav"):
+        if time.time() - old.stat().st_mtime > 3 * 86400:
+            old.unlink()
+    saved = takes / f"{key}.wav"
+    if saved.exists():
+        return 1, saved.read_bytes(), passage["text"]
+    best = try_takes(tts, asr, passage, language, plain, log)
+    if best[0] >= GOOD:
+        part = saved.with_suffix(".part")
+        part.write_bytes(best[1])
+        part.replace(saved)
+    return best
+
+
+def try_takes(tts, asr, passage, language, plain, log):
     body = {"text": passage["text"], "language": {"en": "en_us", "fr": "fr_fr"}.get(language, language),
             "stream": False, "format": "wav", "speaker_mode": "embedding",
             "speaker_embedding_base64": fingerprint(tts, passage["host"])}
@@ -167,7 +236,7 @@ def speak(tts, asr, passage, language, plain=False, log=print):
         wav = post(tts, "/v2/generate", {**body, **delivery(passage, language, strength), "seed": 7 + n})
         made = time.time() - t
         got = heard(asr, wav)
-        s = score(passage["text"], got)
+        s = score(passage["text"], got, language)
         best = max(best, (s, wav, got), key=lambda x: x[0])
         log(f"  {passage['host']:9}{passage.get('style', ''):11}x{strength:<4}{s:.2f} made in {made:.1f}s"
             + ("" if s >= GOOD else f"  heard: {got}"))
@@ -225,8 +294,8 @@ def render(script, out, plain=False, log=log_now):
         for i, p in enumerate(passages):
             s, wav, got = speak(tts, asr, p, language, plain, log)
             if s < GOOD:
-                doubtful.append({"text": p["text"], "heard": got, "score": round(s, 2), "left_out": s < USABLE})
-            if s < USABLE:
+                doubtful.append({"text": p["text"], "heard": got, "score": round(s, 2), "left_out": not usable(p["text"], s)})
+            if not usable(p["text"], s):
                 continue
             with wave.open(io.BytesIO(wav)) as w:
                 rate = w.getframerate()

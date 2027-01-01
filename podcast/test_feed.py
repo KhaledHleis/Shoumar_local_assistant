@@ -48,4 +48,9 @@ for bad in ("/", "/science/feed.xml", "/wrong/science/feed.xml", t, t + "/", t +
             t + "/science/cover.png", f"/{srv.token}x/science/feed.xml", "//science/feed.xml", "/%ff/science/feed.xml"):
     assert get(bad)[0] == 404, bad
 assert (feed.MEDIA / "secret").stat().st_mode & 0o777 == 0o600
+import datetime
+later = datetime.datetime.now(feed.TZ) + datetime.timedelta(minutes=5)
+n = feed.add_episode("science", mp3, e["title"], "corrected", now=later)
+assert len(feed.episodes("science")) == 1 and n["id"] == e["id"] and n["published"] == e["published"]
+assert n["file"] != e["file"] and not (feed.MEDIA / "science" / e["file"]).exists() and not (feed.MEDIA / "science" / js.split("/")[-1]).exists()
 print("all feed checks passed")

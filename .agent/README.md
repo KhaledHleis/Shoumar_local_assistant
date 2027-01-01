@@ -25,6 +25,8 @@ whole context is rebuilt into one prompt, and the model answers with one JSON ob
 | `bot.py` | The whole bot, one file, runs on import |
 | `papers.py` | Fetches papers and queues them for the podcast. Safe to import |
 | `test_papers.py` | Tests of `papers.py` and the bot's episode actions, no network. Run it directly |
+| `RELEASES.md` | Notes of every version, read by Shoumar. Add to it with every change |
+| `test_releases.py` | Checks the format of `RELEASES.md` and how the bot reads it. Run it directly |
 | `morning_jazz.sh` | Standalone: plays a radio stream with a fade-in. Not called by `bot.py` |
 | `test_cal.py` | Manual check of calendar access. **Creates a real event** |
 | `try_voice.py` | Manual: writes sample WAVs of some voices |
@@ -47,6 +49,7 @@ sourcing `.env`. `Restart=always`.
 
 ## Hard rules
 
+- Every change the user can notice gets an entry in `RELEASES.md`, in the same commit. See `changing.md`.
 - `vault/`, state files, `.env` and the key are private: don't copy their contents into tracked
   files, commits, or docs.
 - Don't test against the live vault, token or calendar. See `changing.md`.

@@ -14,10 +14,34 @@ A personal Telegram assistant that uses the `claude` CLI, Google Calendar, and l
 4. Put the Google service-account key in `google-key.json`.
 5. Run the bot: `. ./.env && venv312/bin/python bot.py`
 
+## Restarting
+
+Code changes only take effect after a restart. Shoumar announces it on Telegram and out loud on the speakers.
+
+```bash
+sudo systemctl restart shoumar
+```
+
+Without sudo (the bot runs under your user, and systemd starts it again about 5 seconds after it stops):
+
+```bash
+kill "$(systemctl show -p MainPID --value shoumar)"
+```
+
+Send `/version` on Telegram to see which code is running and since when.
+
+Check that it is running, and read the logs:
+
+```bash
+systemctl status shoumar
+journalctl -u shoumar -n 30
+```
+
 ## Files
 
 - `bot.py`: the bot
 - `morning_jazz.sh`: plays a jazz stream with a slow fade-in
 - `test_cal.py`: checks Google Calendar access
 - `try_voice.py`: makes sample WAVs of a few voices
-- `vault/`: notes and lists (not tracked)
+- `vault/`: notes, lists and ideas (not tracked)
+- `.agent/`: guide to the project and code for AI agents

@@ -20,6 +20,7 @@ REMINDED_FILE = os.path.join(HERE, "reminded.json")
 MODEL = os.environ.get("SHOUMAR_MODEL", "haiku")
 EFFORT = os.environ.get("SHOUMAR_EFFORT", "low")
 BRAIN_DIR = os.path.join(DATA_DIR, "brain")  # Shoumar's own notes
+IDEAS_DIR = os.path.join(DATA_DIR, "ideas")  # his ideas, one file each
 TRASH_DIR = os.path.join(DATA_DIR, "trash")  # old versions and deleted notes
 HISTORY_FILE = os.path.join(HERE, "history.json")
 CHECKINS_FILE = os.path.join(HERE, "checkins.json")
@@ -29,16 +30,36 @@ TIDY_HOUR = 3                # tidy-up runs between this hour and QUIET_TO
 TIDY_MAX_DELETES = 5         # per run
 VOICE_CHANCE = float(os.environ.get("SHOUMAR_VOICE_CHANCE", "0.2"))  # share of replies sent as voice
 QUIET_FROM, QUIET_TO = 22, 7          # no check-ins between these hours
-MAX_PER_DAY = 3
-MIN_GAP = datetime.timedelta(hours=2)
+MAX_PER_DAY = 8
 MAX_LATE = datetime.timedelta(hours=3)  # older missed check-ins are dropped
 os.makedirs(BRAIN_DIR, exist_ok=True)
+os.makedirs(IDEAS_DIR, exist_ok=True)
 os.makedirs(TRASH_DIR, exist_ok=True)
 try:
     with open(HISTORY_FILE, encoding="utf-8") as f:
         history = json.load(f)
 except (FileNotFoundError, ValueError):
     history = []
+
+
+def code_version():
+    """Commit and date of the code, plus a note if bot.py was changed since that commit."""
+    def git(*args):
+        return subprocess.run(["git", "-C", HERE, *args], check=True, capture_output=True,
+                              text=True, timeout=10).stdout.strip()
+    try:
+        version = git("log", "-1", "--format=%h (%cs)")
+        if git("status", "--porcelain", "--", "bot.py"):
+            edited = datetime.datetime.fromtimestamp(os.path.getmtime(__file__), TZ)
+            version += f" + uncommitted changes from {edited:%Y-%m-%d %H:%M}"
+        return version
+    except Exception as e:
+        print("version error:", e, flush=True)
+        return "unknown"
+
+
+VERSION = code_version()  # read once at startup: the code that is running, not what is on disk now
+STARTED = datetime.datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
 opened_now = set()  # notes the model has read while answering the current message
 
 
@@ -244,7 +265,122 @@ def delete_memory(a):
     return f"🗑 Moved to trash: {slug(a['name'])}"
 
 
+# ---------- Ideas (title, body, optional parent; one file each in ideas/) ----------
+def load_ideas():
+    """{id: idea}. The id is the file name, so it stays the same if the title changes."""
+    ideas = {}
+    for f in sorted(os.listdir(IDEAS_DIR)):
+        if not f.endswith(".md"):
+            continue
+        with open(os.path.join(IDEAS_DIR, f), encoding="utf-8") as fh:
+            text = fh.read()
+        idea = {"title": f[:-3], "parent": "", "created": "", "reminded": ""}
+        m = re.match(r"---\n(.*?)\n---\n?(.*)", text, re.S)
+        for line in m.group(1).splitlines() if m else []:
+            key, _, value = line.partition(":")
+            if key in idea and value.strip():
+                idea[key] = value.strip()
+        idea["parent"] = idea["parent"].strip("[]")
+        idea["body"] = (m.group(2) if m else text).strip()
+        ideas[f[:-3]] = idea
+    return ideas
+
+
+def save_idea(key, idea):
+    parent = f"[[{idea['parent']}]]" if idea["parent"] else ""
+    with open(os.path.join(IDEAS_DIR, key + ".md"), "w", encoding="utf-8") as f:
+        f.write(f"---\ntitle: {idea['title']}\nparent: {parent}\ncreated: {idea['created']}\n"
+                f"reminded: {idea['reminded']}\n---\n{idea['body']}\n")
+
+
+def find_idea(name, ideas):
+    """Accepts an id or a title."""
+    name = str(name).strip().strip("[]")
+    for key, idea in ideas.items():
+        if name == key or name.lower() == idea["title"].lower():
+            return key
+    if slug(name) in ideas:
+        return slug(name)
+    raise ValueError(f"no such idea: {name}")
+
+
+def add_idea(a):
+    ideas = load_ideas()
+    title, body = " ".join(a["title"].split()), (a.get("body") or "").strip()
+    key = slug(title)
+    parent = find_idea(a["parent"], ideas) if a.get("parent") else ""
+    if key in ideas:  # keep what he said instead of overwriting or dropping it
+        if body:
+            return update_idea({"id": key, "add": body})
+        return f"• Already in your ideas: {ideas[key]['title']}"
+    save_idea(key, {"title": title, "parent": parent, "body": body, "reminded": "",
+                    "created": datetime.datetime.now(TZ).date().isoformat()})
+    return f"💡 Idea saved: {title}" + (f" (under {ideas[parent]['title']})" if parent else "")
+
+
+def update_idea(a):
+    ideas = load_ideas()
+    key = find_idea(a["id"], ideas)
+    idea = ideas[key]
+    if a.get("title"):
+        idea["title"] = " ".join(a["title"].split())
+    if "parent" in a:
+        parent = up = find_idea(a["parent"], ideas) if a["parent"] else ""
+        seen = set()
+        while up in ideas and up not in seen:
+            if up == key:
+                raise ValueError("an idea can't be under itself")
+            seen.add(up)
+            up = ideas[up]["parent"]
+        idea["parent"] = parent
+    if a.get("body") is not None:
+        idea["body"] = a["body"].strip()
+    if a.get("add"):
+        idea["body"] = (idea["body"] + "\n" + a["add"].strip()).strip()
+    to_trash(os.path.join(IDEAS_DIR, key + ".md"))  # keeps the old version
+    save_idea(key, idea)
+    return f"💡 Idea updated: {idea['title']}"
+
+
+def delete_idea(a):
+    ideas = load_ideas()
+    key = find_idea(a["id"], ideas)
+    for k, idea in ideas.items():
+        if idea["parent"] == key and k != key:  # sub-ideas move up one level
+            idea["parent"] = ideas[key]["parent"]
+            save_idea(k, idea)
+    to_trash(os.path.join(IDEAS_DIR, key + ".md"))
+    return f"🗑 Idea moved to trash: {ideas[key]['title']}"
+
+
+def idea_tree(for_model=False):
+    ideas = load_ideas()
+    lines, shown = [], set()
+
+    def show(key, depth):
+        if key in shown:
+            return
+        shown.add(key)
+        idea, pad = ideas[key], "    " * depth
+        lines.append(f"{pad}- {key} | {idea['title']} | last reminded: {idea['reminded'] or 'never'}"
+                     if for_model else f"{pad}💡 {idea['title']}")
+        lines.extend(f"{pad}    {l}" for l in idea["body"].splitlines() if l.strip())
+        for k in ideas:
+            if ideas[k]["parent"] == key:
+                show(k, depth + 1)
+
+    for key, idea in ideas.items():
+        if idea["parent"] not in ideas:
+            show(key, 0)
+    for key in ideas:  # only reached by a parent loop made by hand in the files
+        show(key, 0)
+    return "\n".join(lines)
+
+
 # ---------- Check-ins (the model picks when and why, the code enforces the limits) ----------
+CHECKIN_ACTIONS = ("schedule_checkin", "update_checkin", "cancel_checkin")
+
+
 def load_checkins():
     try:
         with open(CHECKINS_FILE, encoding="utf-8") as f:
@@ -258,37 +394,68 @@ def save_checkins(c):
         json.dump(c, f, ensure_ascii=False, indent=1)
 
 
-def free_slot(t, taken):
-    """First time from t that respects quiet hours, the daily maximum and the gap."""
-    while True:
-        if t.hour >= QUIET_FROM:
-            t = (t + datetime.timedelta(days=1)).replace(hour=QUIET_TO, minute=0)
-        elif t.hour < QUIET_TO:
-            t = t.replace(hour=QUIET_TO, minute=0)
-        elif sum(x.date() == t.date() for x in taken) >= MAX_PER_DAY:
-            t = (t + datetime.timedelta(days=1)).replace(hour=QUIET_TO, minute=0)
-        else:
-            close = [x for x in taken if abs(x - t) < MIN_GAP]
-            if not close:
-                return t
-            t = max(close) + MIN_GAP
-
-
-def schedule_checkin(a):
-    t = datetime.datetime.fromisoformat(a["at"])
+def checkin_time(at, c):
+    """The time the model asked for. Only quiet hours move it; a full day is refused."""
+    t = datetime.datetime.fromisoformat(at)
     t = t.replace(tzinfo=TZ) if t.tzinfo is None else t.astimezone(TZ)
     if t <= datetime.datetime.now(TZ):
         raise ValueError("that time is already past")
+    t = t.replace(second=0, microsecond=0)
+    if t.hour >= QUIET_FROM:
+        t = (t + datetime.timedelta(days=1)).replace(hour=QUIET_TO, minute=0)
+    elif t.hour < QUIET_TO:
+        t = t.replace(hour=QUIET_TO, minute=0)
+    day = t.date().isoformat()
+    if sum(x[:10] == day for x in c["sent"] + [p["at"] for p in c["pending"]]) >= MAX_PER_DAY:
+        raise ValueError(f"{day} already has {MAX_PER_DAY} check-ins")
+    return t
+
+
+def checkin_topics(why):
+    """One string, whether the model gave one topic or a list."""
+    topics = [str(w).strip() for w in (why if isinstance(why, list) else [why]) if str(w).strip()]
+    if not topics:
+        raise ValueError("a check-in needs a topic")
+    return topics[0] if len(topics) == 1 else " ".join(f"({i}) {w}" for i, w in enumerate(topics, 1))
+
+
+def checkin_ideas(names):
+    ideas = load_ideas()
+    return [find_idea(n, ideas) for n in ([names] if isinstance(names, str) else names or [])]
+
+
+def schedule_checkin(a):
     c = load_checkins()
-    taken = [datetime.datetime.fromisoformat(x)
-             for x in c["sent"] + [p["at"] for p in c["pending"]]]
-    t = free_slot(t.replace(second=0, microsecond=0), taken)
+    t = checkin_time(a["at"], c)
     is_random = a.get("random") is True
     c["pending"].append({"id": uuid.uuid4().hex[:6], "at": t.isoformat(),
-                         "why": a["why"].strip(), "random": is_random})
+                         "why": checkin_topics(a["why"]), "random": is_random,
+                         "ideas": checkin_ideas(a.get("ideas"))})
     save_checkins(c)
     # random ones stay a surprise
     return "" if is_random else f"🕒 I'll check in {t:%a %d/%m at %H:%M}"
+
+
+def update_checkin(a):
+    c = load_checkins()
+    p = next((p for p in c["pending"] if p["id"] == a["id"]), None)
+    if p is None:
+        return f"✗ No such check-in: {a['id']}"
+    c["pending"].remove(p)  # so it doesn't count against its own day
+    new, old_at = dict(p), p["at"]
+    if a.get("at"):
+        new["at"] = checkin_time(a["at"], c).isoformat()
+    if a.get("why"):
+        new["why"] = checkin_topics(a["why"])
+    if "ideas" in a:
+        new["ideas"] = checkin_ideas(a["ideas"])
+    if "random" in a:
+        new["random"] = a["random"] is True
+    c["pending"].append(new)
+    save_checkins(c)
+    if new["random"] or new["at"] == old_at:
+        return ""
+    return f"🕒 Check-in moved to {datetime.datetime.fromisoformat(new['at']):%a %d/%m at %H:%M}"
 
 
 def cancel_checkin(a):
@@ -302,8 +469,14 @@ def cancel_checkin(a):
 
 
 def checkin_listing():
-    return "\n".join(f'{p["id"]} | {p["at"][:16]} | {"random | " if p["random"] else ""}{p["why"]}'
-                     for p in load_checkins()["pending"]) or "(none)"
+    c = load_checkins()
+    lines = [f'{p["id"]} | {datetime.datetime.fromisoformat(p["at"]):%a %Y-%m-%d %H:%M} | '
+             f'{"random | " if p["random"] else ""}{p["why"]}'
+             + (f' | ideas: {", ".join(p["ideas"])}' if p.get("ideas") else "")
+             for p in sorted(c["pending"], key=lambda p: p["at"])]
+    today = datetime.datetime.now(TZ).date().isoformat()
+    sent = ", ".join(x[11:16] for x in c["sent"] if x[:10] == today)
+    return ("\n".join(lines) or "(none)") + f"\nAlready sent today: {sent or 'none'}"
 
 
 # ---------- Voice (Kokoro on the laptop speakers) ----------
@@ -401,7 +574,9 @@ HANDLERS = {"create_event": add_event, "delete_event": delete_event,
             "add_item": add_item, "remove_item": remove_item,
             "remember": remember, "forget": forget,
             "write_memory": write_memory, "delete_memory": delete_memory,
-            "schedule_checkin": schedule_checkin, "cancel_checkin": cancel_checkin, "say": say}
+            "add_idea": add_idea, "update_idea": update_idea, "delete_idea": delete_idea,
+            "schedule_checkin": schedule_checkin, "update_checkin": update_checkin,
+            "cancel_checkin": cancel_checkin, "say": say}
 
 
 # ---------- Telegram ----------
@@ -431,6 +606,13 @@ def announce(text):
 # ---------- Claude ----------
 HEADER = """You are Shoumar, Khaled's friendly personal assistant on Telegram. You help him plan his private life (hobbies, errands, cooking, free time) and you keep his lists and notes. Keep replies short, 1-3 sentences (lists excepted)."""
 
+CHECKIN_HELP = """{"type": "schedule_checkin", "at": "YYYY-MM-DDTHH:MM", "why": ["<topic: a note to your future self, with the context>", "<another topic, if any>"], "ideas": ["<idea id>"], "random": false}  (ideas: only when it is about his ideas)
+{"type": "update_checkin", "id": "<id from the check-in list>", "at": "...", "why": ["..."], "ideas": ["..."], "random": false}  (edits a pending one; give only the fields that change; why replaces all its topics)
+{"type": "cancel_checkin", "id": "<id from the check-in list>"}"""
+
+CHECKIN_RULES = """You own the check-in queue: add, move, rewrite, merge and cancel as many as needed in one answer. One check-in can cover several topics: put things that fit the same moment together in one instead of several messages close to each other (update one with all the topics, cancel the others). Check-ins go out at exactly the time you choose, so choose it for a reason: soon after the thing it follows up on, or when he is likely free; not during his work hours or an event, unless he asked for that time. At most 8 a day, normally far fewer, none from 22:00 to 07:00.
+- Idea check-ins: when his calendar and work hours leave a real stretch of free time (a free evening, a weekend afternoon), schedule a check-in near its start that brings up one or two of his ideas, with their ids in ideas. Prefer those never reminded or reminded longest ago, and what suits the time available. Keep one pending within the next few days as long as he has ideas, not more than one a day."""
+
 ACTIONS = """Reply with ONLY a JSON object, no other text:
 {"reply": "<short message to him>", "actions": []}
 Allowed actions:
@@ -443,8 +625,10 @@ Allowed actions:
 {"type": "open_memory", "name": "<note name from your vault index>"}  (read a note)
 {"type": "write_memory", "name": "short-topic-name", "tags": ["..."], "summary": "<one line>", "content": "<the whole note in markdown>"}  (creates or replaces one of your notes)
 {"type": "delete_memory", "name": "..."}  (moves a note to the trash)
-{"type": "schedule_checkin", "at": "YYYY-MM-DDTHH:MM", "why": "<note to your future self, with the context>", "random": false}
-{"type": "cancel_checkin", "id": "<id from the check-in list>"}
+{"type": "add_idea", "title": "<short title>", "body": "<the idea in his words, may be empty>", "parent": "<id or title of the idea it belongs under, or empty>"}
+{"type": "update_idea", "id": "<idea id>", "title": "...", "body": "...", "add": "...", "parent": "..."}  (give only the fields that change; body replaces the text, add appends to it, an empty parent makes it top-level)
+{"type": "delete_idea", "id": "<idea id>"}  (moves it to the trash; its sub-ideas move up)
+""" + CHECKIN_HELP + """
 {"type": "say", "text": "..."}  (speaks aloud on the home server's speakers)
 Rules:
 - Only use actions when he clearly asks, or agrees to your suggestion. If you are only suggesting, leave actions empty. Your vault is the exception: manage it yourself without being asked.
@@ -452,7 +636,9 @@ Rules:
 - Prefer updating an existing note over creating a new one. Link related notes with [[note-name]]. Reuse existing tags.
 - The index shows only name, tags and summary. When you need what is inside a note, and always before rewriting an existing one, reply with ONLY open_memory actions; you will then be called again with the contents. Keep everything still true when you rewrite.
 - When he says something is no longer true, correct or delete the note (or use forget for memory.md).
-- Check-ins: you can message him first. Schedule one to follow up on something (after a task, a date, an exam) without being asked, with all the context in why. Also keep about one casual one ("random": true) pending within the next few days, at an irregular time of your choosing. Cancel those that no longer make sense, and respect it if he wants fewer. At most 3 a day, 2 hours apart, none from 22:00 to 07:00; the system moves them if needed.
+- Ideas: his ideas are not tasks. When he shares an idea, save it with add_idea, never on the todo list, and don't ask when he will do it. A new thought that builds on an existing idea (an extra feature, a variation, a spin-off) is its own idea: use add_idea with parent set. Use update_idea only for details or corrections of the same idea. When he says he is free or bored, or asks what to do, suggest one or two of his ideas. Put one on the todo list only if he asks.
+- Check-ins: you can message him first. Schedule them to follow up on something (after a task, a date, an exam) without being asked. Also keep about one casual one ("random": true) pending within the next few days. Respect it if he wants fewer.
+- """ + CHECKIN_RULES + """
 - memory.md is only for a few core facts you need every time; put details in the vault. The lists are not part of the vault.
 - Use remember only for lasting facts he states about himself, or when he asks you to remember something.
 - When you include actions, word your reply as what you are about to do ("Adding tomatoes to groceries"), never as already done: the system adds a check-mark line once it really worked.
@@ -474,10 +660,13 @@ def ask_claude(text, why=None):
     now = datetime.datetime.now(TZ).strftime("%A %Y-%m-%d %H:%M")
     convo = "\n".join(f"{who}: {t}" for who, t in history[-8:]) or "(start of conversation)"
     prompt = (
-        f"{HEADER}\nCurrent date and time: {now} (Europe/Paris).\n\n"
+        f"{HEADER}\nCurrent date and time: {now} (Europe/Paris).\n"
+        f"Your code version: {VERSION}, running since {STARTED}. Mention it only if he asks.\n\n"
         f"Notes about him (memory.md):\n{read_note('memory.md', '(empty)')}\n\n"
         f"Grocery list (groceries.md):\n{read_note('groceries.md', '(empty)')}\n\n"
         f"To-do list (todo.md):\n{read_note('todo.md', '(empty)')}\n\n"
+        f"His ideas (id | title, then the body; sub-ideas are indented):\n"
+        f"{idea_tree(for_model=True) or '(none)'}\n\n"
         f"Your memory vault index (name [tags] summary):\n{brain_index()}\n\n"
         f"His personal calendar, next 14 days (id | start -> end | title). "
         f"It does not include his work calendar, so use the work hours from the notes instead:\n"
@@ -485,7 +674,9 @@ def ask_claude(text, why=None):
         f"Recent conversation:\n{convo}\n\n"
         f"Your pending check-ins (id | time | note):\n{checkin_listing()}\n\n"
         + (f"His new message:\n{text}\n\n" if why is None else
-           f"This is NOT a message from him. A check-in you scheduled is due now. Your note: {why}\n"
+           f"This is NOT a message from him. A check-in you scheduled is due now. Your notes:\n{why}\n"
+           "Cover all of it in one natural message. If he is probably busy right now, you may leave "
+           "reply empty and schedule it again for a better time. "
            "Put the message to send him in reply, or leave reply empty if it no longer makes sense. "
            "Only memory reading and check-in actions are allowed now.\n\n")
         + ACTIONS.replace("MINUTES_HERE", str(REMIND_MIN))
@@ -524,7 +715,7 @@ def ask_claude(text, why=None):
     for a in data.get("actions", []):
         if a.get("type") == "open_memory":
             continue
-        if why is not None and a.get("type") not in ("schedule_checkin", "cancel_checkin"):
+        if why is not None and a.get("type") not in CHECKIN_ACTIONS:
             continue
         try:
             done.append(HANDLERS[a["type"]](a))
@@ -601,14 +792,20 @@ def run_due_checkins():
     due = [p for p in c["pending"] if datetime.datetime.fromisoformat(p["at"]) <= now]
     if not due:
         return
-    p = min(due, key=lambda x: x["at"])
-    c["pending"].remove(p)
+    c["pending"] = [p for p in c["pending"] if p not in due]
     save_checkins(c)  # removed first, so a failure can't make it repeat
-    late = now - datetime.datetime.fromisoformat(p["at"]) > MAX_LATE
-    quiet = now.hour >= QUIET_FROM or now.hour < QUIET_TO
-    if late or quiet or (p["random"] and c["unanswered"]):
+    if now.hour >= QUIET_FROM or now.hour < QUIET_TO:
         return
-    text = ask_claude("", why=p["why"])
+    due = [p for p in due if now - datetime.datetime.fromisoformat(p["at"]) <= MAX_LATE
+           and not (p["random"] and c["unanswered"])]
+    if not due:
+        return
+    # everything due at the same time goes out as one message
+    about = [i for p in due for i in p.get("ideas", [])]
+    why = "\n".join("- " + p["why"] for p in sorted(due, key=lambda p: p["at"]))
+    if about:
+        why += "\nIdeas to bring up (see his ideas above): " + ", ".join(about)
+    text = ask_claude("", why=why)
     if not text:
         return
     send_reply(text, True)
@@ -618,6 +815,11 @@ def run_due_checkins():
     c["sent"] = [x for x in c["sent"] if x[:10] >= today] + [now.isoformat()]
     c["unanswered"] = True
     save_checkins(c)
+    ideas = load_ideas()
+    for key in about:
+        if key in ideas:  # it may have been deleted since
+            ideas[key]["reminded"] = today
+            save_idea(key, ideas[key])
 
 
 # ---------- Nightly tidy-up ----------
@@ -626,13 +828,13 @@ TIDY = """You are Shoumar's nightly memory tidy-up. Nobody is chatting with you.
 Allowed actions:
 {"type": "write_memory", "name": "...", "tags": ["..."], "summary": "<one line>", "content": "<the whole note>"}
 {"type": "delete_memory", "name": "..."}
-{"type": "schedule_checkin", "at": "YYYY-MM-DDTHH:MM", "why": "<note to your future self>", "random": false}
-{"type": "cancel_checkin", "id": "..."}
+""" + CHECKIN_HELP + """
 Jobs:
 1. Merge duplicate or overlapping notes (write the merged note, then delete the others). Never lose a fact that is still true.
 2. Where facts conflict, keep the newer one. Fix tags, summaries and [[links]].
 3. Delete a note only if it is merged elsewhere or clearly obsolete. When unsure, keep it. Change nothing that is already fine.
-4. Plan check-ins for the coming days from the calendar, notes and recent conversation: follow-ups with a clear reason, plus one or two casual ones ("random": true) at irregular times. Cancel pending ones that no longer make sense. At most 3 a day, 2 hours apart, none from 22:00 to 07:00.
+4. Plan check-ins for the coming days from the calendar, notes, ideas and recent conversation: follow-ups with a clear reason, plus one or two casual ones ("random": true). Review the whole queue: fix badly timed ones, merge those that belong together, cancel those that no longer make sense.
+""" + CHECKIN_RULES + """
 Never store passwords, keys or bank details."""
 
 
@@ -654,12 +856,13 @@ def tidy_up():
         f"{TIDY}\n\nNow: {now} (Europe/Paris)\n\nCore facts (memory.md, read only):\n"
         f"{read_note('memory.md', '(empty)')}\n\nIndex:\n{brain_index()}\n\n"
         "Notes:\n" + "\n".join(notes) +
+        f"\n\nHis ideas (read only):\n{idea_tree(for_model=True) or '(none)'}"
         f"\n\nPending check-ins:\n{checkin_listing()}\n\nCalendar:\n{upcoming_events()}"
         f"\n\nRecent conversation:\n{convo}", TIDY_MODEL, "medium")
     out = r.stdout.strip()
     data = json.loads(out[out.index("{"): out.rindex("}") + 1])
     changes, write_failed, deletes = [], False, 0
-    allowed = ("write_memory", "delete_memory", "schedule_checkin", "cancel_checkin")
+    allowed = ("write_memory", "delete_memory") + CHECKIN_ACTIONS
     # writes go first, so a note is never deleted before its merged copy exists
     for a in sorted(data.get("actions", []), key=lambda a: a.get("type") == "delete_memory"):
         kind = a.get("type")
@@ -717,7 +920,7 @@ announce("🟢 Server is up. Shoumar is online." if uptime < 300 else "Shoumar r
 threading.Thread(target=reminder_loop, daemon=True).start()
 
 offset = None
-print("Shoumar running. Ctrl+C to stop.", flush=True)
+print(f"Shoumar {VERSION} running. Ctrl+C to stop.", flush=True)
 while True:
     try:
         params = {"timeout": 50}
@@ -760,6 +963,10 @@ while True:
                     reply = f"✗ Tidy-up failed: {e}"
             elif text in ("/groceries", "/todo"):
                 reply = "\n".join(open_items(text[1:])) or "The list is empty."
+            elif text == "/version":
+                reply = f"Version: {VERSION}\nRunning since: {STARTED}"
+            elif text == "/ideas":
+                reply = idea_tree()[:4000] or "No ideas yet."
             else:
                 call("sendChatAction", chat_id=CHAT_ID, action="typing")
                 add_history("Khaled", text)

@@ -30,6 +30,10 @@ def program(name):
     return name
 
 
+def plain(text):
+    return re.sub(r"[^a-z0-9]+", " ", text.lower())
+
+
 class Podcast:
     def __init__(self, vault, media):
         self.dir, self.media = os.path.join(vault, "podcast"), media
@@ -41,13 +45,57 @@ class Podcast:
         if not topic:
             raise ValueError("an episode needs a subject")
         when = datetime.datetime.now(papers.TZ)
+        req = self.new_request(show, topic, note, when, now=now is True)
+        return req
+
+    def new_request(self, show, title, note, when=None, **more):
+        when = when or datetime.datetime.now(papers.TZ)
         req = {"id": f"{when:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}", "show": show, "kind": "topic",
                "languages": papers.LANGUAGES if show == "deep-dive" else ["fr" if show == "french" else "en"],
-               "status": "queued", "title": topic, "note": str(note or "").strip(),
-               "created": when.isoformat(timespec="seconds"), "now": now is True}
+               "status": "queued", "title": title, "note": str(note or "").strip(),
+               "created": when.isoformat(timespec="seconds"), **more}
         hidden = os.path.join(self.requests, "." + req["id"])  # renamed once complete
         write_json(os.path.join(hidden, "request.json"), req)
         os.rename(hidden, os.path.join(self.requests, req["id"]))
+        return req
+
+    def wait_for_pdf(self, title, source, note="", show="deep-dive", **more):
+        """Keep a request whose paper only the listener can open. give_pdf brings it back to life."""
+        for r in papers.need_pdf(self.requests):
+            if r.get("source") == source:
+                return r
+        return self.new_request(show, papers.one_line(title) or papers.one_line(source), note, source=source,
+                                **{**more, "kind": "paper", "status": "needs_pdf"})
+
+    def give_pdf(self, data, filename, caption=""):
+        """Attach a PDF to the request that waits for it. None when no request does."""
+        pending = papers.need_pdf(self.requests)
+        if not pending or not papers.is_pdf(data):
+            return None
+        text, title, pages = papers.read_pdf(data)
+        start, found = plain(title + " " + text[:3000]), []
+        for r in pending:
+            words = [w for w in plain(r["title"]).split() if len(w) > 3]
+            known = not r["title"].startswith("http") and len(words) > 1
+            share = sum(w in start.split() for w in words) / len(words) if known else 0
+            doi = re.search(r"10\.\d{4,}/[^\s?#]+", r.get("source", ""))
+            if doi and doi[0].lower() in text[:20000].lower():
+                share = 1
+            if not known and len(pending) == 1:
+                share = max(share, 0.8)  # only its link is known, and nothing else is waiting
+            found.append((share, r))
+        share, req = max(found, key=lambda x: x[0])
+        if share < 0.75:
+            return None
+        folder = os.path.join(self.requests, req["id"])
+        with open(os.path.join(folder, "paper.pdf"), "wb") as f:
+            f.write(data)
+        with open(os.path.join(folder, "paper.txt"), "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+        req.update(status="queued", kind="paper", pages=pages, words=len(text.split()),
+                   title=papers.one_line(title) or req["title"],
+                   note=(req.get("note", "") + "\n" + caption.strip()).strip())
+        papers.save_request(self.requests, req)
         return req
 
     def change(self, rid, note=None, now=None, minutes=None):
@@ -63,6 +111,8 @@ class Podcast:
 
     def when(self, req):
         """When a waiting request is made, in words."""
+        if req["status"] == "needs_pdf":
+            return "waiting for you to send the PDF"
         plan = self.schedule().get(req["show"])
         return "being made next" if req.get("now") or not plan else f"for the next {self.days_text(plan)} episode"
 
@@ -172,7 +222,16 @@ class Podcast:
     def news_text(item):
         if item.get("failed"):
             return f"⚠️ I couldn't make this episode: {item['failed']}\n{item.get('why', '')}".strip()
-        return f"🎙 New episode: {item['title']}\n{item['show_title']}, {item['minutes']} min\n\n{item['summary']}"
+        if item.get("need_pdf"):
+            return (f"📄 For a deep dive I need your help: I could only read the abstract of \"{item['need_pdf']}\", "
+                    f"and I'd rather not explain it from that.\n{item.get('url', '')}\n\n"
+                    "Could you send me the PDF here? The episode waits for it.")
+        text = f"🎙 New episode: {item['title']}\n{item['show_title']}, {item['minutes']} min\n\n{item['summary']}"
+        if item.get("left_out"):
+            text += ("\n\n📄 Left out, because I could only read the abstract:\n"
+                     + "\n".join(f"• {t}" for t in item["left_out"][:5])
+                     + "\nSend me the PDF if you want an episode about one of them.")
+        return text
 
     # ---------- For the model's prompt ----------
     def overview(self):

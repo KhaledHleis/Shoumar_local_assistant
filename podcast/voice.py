@@ -3,10 +3,11 @@
 python3 voice.py <script.json> <out.mp3> [--plain]
 
 Script: {"language": "en", "passages": [{"host": "arthur", "text": "...", "style": "curious",
-         "pace": -1..1, "stress": ["word"], "pause": seconds after it}, ...]}
+         "pace": -1..1, "stress": ["word"], "pause": seconds after it,
+         "section": "title, when this passage opens a section"}, ...]}
 Only host and text are required.
 """
-import array, base64, contextlib, difflib, hashlib, io, json, os, pathlib, re, socket, subprocess, sys, tempfile, time
+import array, base64, contextlib, difflib, hashlib, io, json, math, os, pathlib, re, socket, subprocess, sys, tempfile, time
 import unicodedata, urllib.request, wave
 
 KIT = pathlib.Path(os.path.expanduser(os.environ.get("PODCAST_VOICES", "~/.cache/shoumar-tts")))
@@ -42,10 +43,15 @@ STYLES = {
 HOST_STYLE = {"savannah": 0.25}
 # Characters per second asked of the model. Always send one: without it, short lines of the cloned
 # French voices run on into made-up words.
-RATE = {"en": 15, "fr": 12}
+RATE = {"en": 14, "fr": 12}
 # The style stops this far into a passage. Kept up to the end, it also makes the voice run on.
 STYLE_PART = 0.55
-STRENGTHS = [1, 1, 0.5, 0.5, 0, 0]  # of the style, for each try
+# Each try: how much of the style, and what follows the text. The model often stops before the last
+# sound has died away; the dots make that rarer, and the other tries have a new seed.
+TRIES = [(1, ""), (1, " ..."), (1, " ..."), (0.5, " ..."), (0.5, ""), (0, " ..."), (0, "")]
+ESCAPE = r"[=;#\\]"  # what ffmpeg's metadata files need escaped
+# Silences in seconds, when the script doesn't give one. Listeners need time to follow.
+GAPS = {"sentence": 0.45, "turn": 0.55, "slow": 0.3, "section": 0.9}
 GOOD = 0.95   # the words are right
 USABLE = 0.8  # worse than this after all tries: leave the passage out
 MISHEARD = 0.65  # enough when nothing was added at the end: names and Greek letters are often misheard
@@ -157,7 +163,7 @@ def score(text, got, language="en"):
 def delivery(passage, language, strength=1.0):
     """The part of a Zonos request that sets how a passage is spoken."""
     text, spans = passage["text"], []
-    strength *= HOST_STYLE.get(passage.get("host"), 1)
+    emphasis, strength = strength, strength * HOST_STYLE.get(passage.get("host"), 1)
     if strength:
         doses = {k: v * strength for k, v in {**BASE, **STYLES[passage.get("style", "neutral")]}.items() if v}
         end, at = max(1, round(len(text) * STYLE_PART)), 0
@@ -169,14 +175,23 @@ def delivery(passage, language, strength=1.0):
                 spans.append({"start": at, "end": min(m.start(), end), "controls": doses})
             inside = doses if m.start() < end else {}
             spans.append({"start": m.start(), "end": m.end(), "controls":
-                          {**inside, "emphasis_nv_nodur.emphasis": 4 * strength,
-                           "mood.arousal": inside.get("mood.arousal", 0) + strength}})
+                          {**inside, "emphasis_nv_nodur.emphasis": 4.5 * emphasis,
+                           "mood.arousal": inside.get("mood.arousal", 0) + emphasis}})
             at = m.end()
         if at < end:
             spans.append({"start": at, "end": end, "controls": doses})
     pace = max(-1.0, min(1.0, float(passage.get("pace", 0))))
     body = {"condition_values": {"speaking_rate": round(RATE[language] * (1 + 0.2 * pace), 1)}}
-    return {**body, "control_spans": spans} if spans else body
+    # "reading" follows the voice through the text. The default only guesses from the speaking rate, and
+    # then the stress falls on another word.
+    return {**body, "control_spans": spans, "control_span_follow": "reading"} if spans else body
+
+
+def cut_off(wav):
+    """True when the sound stops dead at the end of a take instead of dying away."""
+    with wave.open(io.BytesIO(wav)) as w:
+        rate, a = w.getframerate(), array.array("h", w.readframes(w.getnframes()))
+    return max(map(abs, a[-rate * 30 // 1000:]), default=0) > max(300, 0.025 * max(map(abs, a), default=0))
 
 
 def clip(host):
@@ -216,7 +231,7 @@ def speak(tts, asr, passage, language, plain=False, log=print):
     takes = KIT / "takes"
     takes.mkdir(exist_ok=True)
     key = {k: passage.get(k) for k in ("host", "text", "style", "pace", "stress")}
-    key = hashlib.sha256(json.dumps([key, language, plain, HOSTS[passage["host"]], BASE, STYLES, RATE, HOST_STYLE],
+    key = hashlib.sha256(json.dumps([2, key, language, plain, HOSTS[passage["host"]], BASE, STYLES, RATE, HOST_STYLE],
                                     sort_keys=True).encode()).hexdigest()[:24]
     for old in takes.glob("*.wav"):
         if time.time() - old.stat().st_mtime > 3 * 86400:
@@ -236,17 +251,20 @@ def try_takes(tts, asr, passage, language, plain, log):
     body = {"text": passage["text"], "language": {"en": "en_us", "fr": "fr_fr"}.get(language, language),
             "stream": False, "format": "wav", "speaker_mode": "embedding",
             "speaker_embedding_base64": fingerprint(tts, passage["host"])}
-    best = (-1, b"", "")
-    for n, strength in enumerate([0] * 4 if plain else STRENGTHS):
+    best, best_rank = (-1, b"", ""), -9
+    for n, (strength, after) in enumerate([(0, ""), (0, " ...")] * 3 if plain else TRIES):
         t = time.time()
-        wav = post(tts, "/v2/generate", {**body, **delivery(passage, language, strength), "seed": 7 + n})
+        wav = post(tts, "/v2/generate", {**body, "text": passage["text"] + after,
+                                         **delivery(passage, language, strength), "seed": 7 + n})
         made = time.time() - t
         got = heard(asr, wav)
-        s = score(passage["text"], got, language)
-        best = max(best, (s, wav, got), key=lambda x: x[0])
+        s, cut = score(passage["text"], got, language), cut_off(wav)
+        rank = min(s, GOOD) - 0.1 * cut  # a cut ending is bad, wrong words are worse
+        if rank > best_rank:
+            best, best_rank = (s, wav, got), rank
         log(f"  {passage['host']:9}{passage.get('style', ''):11}x{strength:<4}{s:.2f} made in {made:.1f}s"
-            + ("" if s >= GOOD else f"  heard: {got}"))
-        if s >= GOOD:
+            + (" CUT" if cut else "") + ("" if s >= GOOD else f"  heard: {got}"))
+        if s >= GOOD and not cut:
             break
     return best
 
@@ -258,15 +276,45 @@ def trim(pcm, rate):
     loud = [i for i in range(0, len(a), step) if max(map(abs, a[i:i + step])) > 250]
     if not loud:
         return pcm
-    return pcm[max(0, loud[0] - 5 * step) * 2:(loud[-1] + 6 * step) * 2]
+    out = array.array("h", pcm[max(0, loud[0] - 5 * step) * 2:(loud[-1] + 12 * step) * 2])
+    fade = min(len(out), 4 * step)  # softens the few endings that stay abrupt
+    for i in range(fade):
+        out[-1 - i] = out[-1 - i] * i // fade
+    return out.tobytes()
+
+
+def chime(rate, notes, every, ring):
+    """A short soft tune, made here so that it needs no licence. notes: frequencies, one after the other."""
+    total = int(rate * (every * (len(notes) - 1) + ring))
+    out = [0.0] * total
+    for k, f in enumerate(notes):
+        start = int(rate * every * k)
+        for i in range(total - start):
+            t = i / rate
+            if t > ring:
+                break
+            soft = min(1, t / 0.008) * math.exp(-3.2 * t) * min(1, (ring - t) / 0.2)
+            out[start + i] += soft * (math.sin(2 * math.pi * f * t) + 0.3 * math.exp(-5 * t) * math.sin(8 * math.pi * f * t))
+    top = max(map(abs, out))
+    return array.array("h", (int(7000 * v / top) for v in out)).tobytes()
+
+
+TUNES = {"opening": ([293.7, 440, 587.3, 740, 880], 0.24, 2.2), "section": ([587.3, 880], 0.18, 1.3),
+         "closing": ([880, 740, 587.3, 440, 293.7], 0.24, 2.4)}
 
 
 def log_now(line):
     print(line, flush=True)
 
 
-def split_long(passages, limit=110):
-    """Cut long passages between sentences. The model starts to add words when a text gets long."""
+def slower(p):
+    """Extra silence around what is said slowly or thoughtfully: that is where the listener has to think."""
+    return GAPS["slow"] if p.get("pace", 0) <= -0.2 or p.get("style") in ("calm", "thoughtful") else 0
+
+
+def split_long(passages, limit=75):
+    """Cut passages between sentences: the model adds words when a text gets long, and it hardly stops
+    between two sentences, so the silence has to come from here."""
     out = []
     for p in passages:
         parts = [""]
@@ -277,15 +325,18 @@ def split_long(passages, limit=110):
             parts[-1] = f"{parts[-1]} {sentence}".strip()
         for i, text in enumerate(parts):
             piece = {**p, "text": text}
+            if i:
+                piece.pop("section", None)
             if i + 1 < len(parts):
-                piece["pause"] = 0.2
+                piece["pause"] = GAPS["sentence"] + slower(p)
             out.append(piece)
     return out
 
 
 def render(script, out, plain=False, log=log_now):
     """Returns {"seconds", "made_in", "doubtful": [passages whose words could not be confirmed],
-    "segments": [{"start", "end", "host", "text"}]}; the segments become the transcript."""
+    "segments": [{"start", "end", "host", "text"}], "sections": [{"start", "title"}]}. The segments become
+    the transcript and the sections the chapters."""
     language, passages = script["language"], split_long(script["passages"])
     for p in passages:
         if p["host"] not in HOSTS or p.get("style", "neutral") not in STYLES:
@@ -301,10 +352,12 @@ def render(script, out, plain=False, log=log_now):
 
 def render_with(server, language, passages, out, plain, log):
     start, pcm, rate, doubtful = time.time(), b"", 44100, []
-    segments = []
+    segments, sections = [], []
+    heads = [x for name, file in (("en_us", "zonos3_mini_heads"), ("fr_fr", "zonos3_mini_heads_fr"))
+             for x in ("--laci-heads", f"{name}={KIT / 'z3/src/assets/laci_heads' / file}.json")]
     a, b = free_port(), free_port()
     with running([server[0], KIT / "z3/gguf/backbone-ptq.gguf", server[1], "--host", "127.0.0.1", "--port", a,
-                  "--batch", "1", "--zac-threads", "1"],
+                  "--batch", "1", "--zac-threads", "1", *heads],
                  a, "/v2/capabilities") as tts, \
          running([LLAMA, "-m", KIT / "asr/Qwen3-ASR-0.6B-Q8_0.gguf", "-mm", KIT / "asr/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
                   "--host", "127.0.0.1", "--port", b, "-t", THREADS, "-np", "1", "-c", "4096"], b, "/health") as asr:
@@ -316,21 +369,38 @@ def render_with(server, language, passages, out, plain, log):
                 continue
             with wave.open(io.BytesIO(wav)) as w:
                 rate = w.getframerate()
+                if p.get("section"):
+                    sections.append({"start": round(len(pcm) / 2 / rate, 2), "title": p["section"]})
+                    tune = chime(rate, *TUNES["section" if pcm else "opening"])
+                    lead = GAPS["section"] if pcm else 0
+                    pcm += b"\0\0" * int(rate * lead) + tune + b"\0\0" * int(rate * 0.3)
                 begin = len(pcm) / 2 / rate
                 pcm += trim(w.readframes(w.getnframes()), rate)
                 segments.append({"start": round(begin, 2), "end": round(len(pcm) / 2 / rate, 2),
                                  "host": p["host"].capitalize(), "text": p["text"]})
             turn = i + 1 < len(passages) and passages[i + 1]["host"] != p["host"]
-            gap = float(p.get("pause", 0.35 if turn else 0.25)) + (0.2 if language == "fr" else 0)
+            gap = float(p.get("pause", GAPS["turn" if turn else "sentence"] + slower(p))) + (0.2 if language == "fr" else 0)
             pcm += b"\0\0" * int(rate * max(0, min(gap, 3)))
+    if sections:
+        pcm += b"\0\0" * int(rate * 0.5) + chime(rate, *TUNES["closing"])
     with tempfile.NamedTemporaryFile(suffix=".wav") as f:
         with wave.open(f.name, "wb") as w:
             w.setparams((1, 2, rate, 0, "NONE", ""))
             w.writeframes(pcm)
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f.name, "-af", "loudnorm=I=-16:TP=-1.5",
-                        "-ar", "44100", "-b:a", "96k", str(out)], check=True)
+        marks = pathlib.Path(f.name + ".txt")  # the chapters go inside the mp3
+        ends = [x["start"] for x in sections[1:]] + [len(pcm) / 2 / rate]
+        marks.write_text(";FFMETADATA1\n" + "".join(
+            f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={int(x['start'] * 1000)}\nEND={int(end * 1000)}\n"
+            f"title={re.sub(ESCAPE, lambda m: chr(92) + m[0], x['title'])}\n"
+            for x, end in zip(sections, ends)), encoding="utf-8")
+        try:
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f.name, "-i", str(marks), "-map_metadata", "1",
+                            "-map_chapters", "1", "-map", "0:a", "-af", "loudnorm=I=-16:TP=-1.5",
+                            "-ar", "44100", "-b:a", "96k", str(out)], check=True)
+        finally:
+            marks.unlink(missing_ok=True)
     return {"seconds": round(len(pcm) / 2 / rate, 1), "made_in": round(time.time() - start, 1), "doubtful": doubtful,
-            "segments": segments}
+            "segments": segments, "sections": sections}
 
 
 if __name__ == "__main__":

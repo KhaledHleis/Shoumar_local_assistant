@@ -2,7 +2,7 @@
 import contextlib, datetime, io, json, os, tempfile, unittest
 from unittest import mock
 import papers
-from test_papers import load_bot
+from test_papers import PDF, load_bot, make_pdf
 
 SHOWS = {"science": {"title": "News", "topics": ["AI"], "minutes": 12},
          "french": {"title": "Doucement", "topics": [], "minutes": 8},
@@ -90,6 +90,31 @@ class Chat(unittest.TestCase):
         self.assertIn("Tokens a", pending[0]["why"])
         self.assertIn("Tokens b", pending[0]["why"])
         self.assertIn("T18:30", pending[0]["at"])
+
+    def test_blocked_paper(self):
+        url = "https://journal.example/doi/10.1234/abc.5"
+        self.bot.history[:] = [["Khaled", url]]
+        blocked = papers.PaperError("no", blocked=True, title="A Paper About Microphones")
+        with mock.patch.object(papers, "fetch", side_effect=blocked):
+            self.assertIn("send it to me", self.bot.request_episode({"url": url, "note": "the maths"}))
+            self.bot.request_episode({"url": url})
+        self.assertEqual(papers.waiting(self.bot.REQUESTS_DIR), [])  # the writer must not start
+        self.assertEqual(len(papers.need_pdf(self.bot.REQUESTS_DIR)), 1)
+        self.assertIn("waiting for you", self.bot.episode_listing())
+        with mock.patch.object(papers, "fetch", side_effect=papers.PaperError("bad link")):
+            self.assertRaises(ValueError, self.bot.request_episode, {"url": url})
+        other = make_pdf("Completely Different Subject")
+        self.assertIsNone(self.p.give_pdf(other, "x.pdf"))
+        req = self.p.give_pdf(PDF, "a.pdf", "start with noise")
+        self.assertEqual((req["status"], req["note"]), ("queued", "the maths\nstart with noise"))
+        self.assertTrue(os.path.exists(os.path.join(self.bot.REQUESTS_DIR, req["id"], "paper.txt")))
+        self.assertIsNone(self.p.give_pdf(PDF, "a.pdf"))
+
+    def test_news_about_papers(self):
+        text = self.p.news_text({"need_pdf": "Deep Cables", "url": "https://x.org"})
+        self.assertIn("send me the PDF", text)
+        item = {"title": "T", "show_title": "N", "minutes": 9, "summary": "S", "left_out": ["Closed paper"]}
+        self.assertIn("• Closed paper", self.p.news_text(item))
 
 
 if __name__ == "__main__":

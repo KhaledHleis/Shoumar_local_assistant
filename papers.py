@@ -20,7 +20,10 @@ AGENT = "Mozilla/5.0 (X11; Linux x86_64) paper-fetcher/1.0"
 
 
 class PaperError(ValueError):
-    """The message is written for him."""
+    """A problem in words for the user. blocked: the paper exists, but only a person can get its full text."""
+    def __init__(self, text, blocked=False, title=""):
+        super().__init__(text)
+        self.blocked, self.title = blocked, title
 
 
 # ---------- Download ----------
@@ -64,7 +67,8 @@ def download(url):
             return b"".join(chunks), r.url, r.headers.get_content_charset() or "utf-8"
     except urllib.error.HTTPError as e:
         raise PaperError(f"the site refused the download (error {e.code}). "
-                         "Download the PDF yourself and send it to me here")
+                         "Download the PDF yourself and send it to me here",
+                         blocked=e.code in (401, 402, 403, 406, 429, 451, 503))
     except PaperError:
         raise
     except Exception as e:
@@ -213,7 +217,7 @@ def fetch(url):
     text = page.text()
     if len(text.split()) < (MIN_PAPER_WORDS if is_paper else MIN_WORDS):
         raise PaperError("I could only reach a short page there, not the full text. "
-                         "Download the PDF and send it to me here")
+                         "Download the PDF and send it to me here", blocked=is_paper, title=title)
     return {"text": text, "title": title, "pages": None, "pdf": None}
 
 
@@ -246,10 +250,15 @@ def waiting(root):
     return [r for r in load_requests(root) if r["status"] == "queued"]
 
 
+def need_pdf(root):
+    """Requests that wait for him to send the full text."""
+    return [r for r in load_requests(root) if r["status"] == "needs_pdf"]
+
+
 def find_waiting(root, rid):
     for r in load_requests(root):
         if r["id"] == str(rid).strip():
-            if r["status"] != "queued":
+            if r["status"] not in ("queued", "needs_pdf"):
                 raise PaperError("that episode is already being made or finished")
             return r
     raise PaperError(f"no such episode request: {rid}")

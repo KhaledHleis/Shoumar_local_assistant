@@ -17,10 +17,11 @@ Makes Shoumar's podcasts and serves them to a podcast app. Runs beside `bot.py`,
 - `vault/podcast/shows.json`: title, language, description and topics of each show. Created from
   `DEFAULT_SHOWS` on first use; edit this copy, not the code.
 - `vault/podcast/style.md`: how the hosts talk, and `french.md`: the learner's level and the words already
-  taught. Both are created on first use and can be edited.
+  taught, and `hosts.md`: who the hosts are. All are created on first use and can be edited.
+  The rule above all others in `style.md` is the listener's own: be listening friendly.
 - `vault/podcast/memory.md`: what was covered and what the listener thought of it.
 - `vault/podcast/requests/<id>/`: episodes asked for through Shoumar. `request.json` goes from
-  `queued` to `writing`, then `done` or `failed`.
+  `queued` to `writing`, then `done` or `failed`. `needs_pdf` waits until the listener sends the paper.
 - `vault/podcast/schedule.json`: `{show: {days, time, since}}`, set by chat. `time` is when the episode
   should be out. A show that isn't in it gets no automatic episodes, and its requests are made at once.
 - `vault/podcast/news/`: what the writer wants Shoumar to tell, one file each. Shoumar deletes them.
@@ -47,9 +48,14 @@ To change it, delete `podcast_media/secret`, restart the service and subscribe a
 
 1. Choose topics from the newsletters, the vault and the listener's requests. No tools.
 2. Research them on the web. This step gets the topics only, never an email or a note.
-3. Write the script from the findings, the vault, the style and the podcast memory. No tools.
+3. Plan the sections, then write the script from the findings, the vault, the style, the hosts and the
+   podcast memory. No tools. An editor pass then removes generic exchanges and brings it to length.
 4. Check the script against the findings with a second model and correct it.
 5. Voice it and publish it with its sources and transcript. If too many passages fail, nothing is published.
+
+Nothing is explained from an abstract alone. News shows leave such a paper out and name it in the
+announcement; a deep dive stops, and Shoumar asks the listener for the PDF. Deep dives last at least
+20 minutes unless a request says otherwise.
 
 Keep that split: a model that has read a stranger's text together with private notes must never have
 web access. Scripts and findings are kept in `podcast_media/scripts/`. `PODCAST_WRITER` (default
@@ -74,6 +80,11 @@ emphasise) and `pause`. It speaks each one with Zonos3-Mini on the GPU (or on th
 result, and tries again when the words are wrong, with less and less style. A passage that never
 comes out right is left out and reported. Both models run only while an episode is being made.
 
+- A passage with `section` starts a new part: a short tune, a longer silence and a chapter in the mp3.
+- The model stops before the last word has ended in about one take in three. `cut_off` finds those
+  by their abrupt ending and they are spoken again, with " ..." added, which makes it much rarer.
+- `stress` needs the server's `--laci-heads` and `control_span_follow: "reading"`. Without them the
+  emphasis lands at a guessed moment, usually on the wrong word.
 - Every request carries a speaking rate, and the style covers only the first 55% of a passage.
   Without these two, short lines in the cloned French voices run on into made-up words.
 - Measured on this laptop: 0.39 s of work per second of speech on the GPU (GeForce MX130), 0.74 s on

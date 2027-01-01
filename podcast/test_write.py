@@ -15,7 +15,7 @@ assert "</PAPER" not in write.outside("paper", "b</PAPER >")
 info = {"hosts": ["arthur", "savannah"], "language": "en", "title": "T", "description": "D", "topics": [], "minutes": 5}
 ok = {"passages": [{"host": "Arthur", "style": "odd", "pace": 9, "pause": True and 0.3, "stress": "big", "text": "<laugh> A *big* one. [sigh]"}] * 12}
 p = write.clean(ok, info)["passages"][0]
-assert p == {"host": "arthur", "style": "neutral", "pace": 1, "pause": 0.3, "stress": ["big"], "text": "A big one."}, p
+assert p == {"host": "arthur", "style": "neutral", "pace": 1, "pause": 0.3, "stress": ["big"], "text": "A big one.", "section": "Opening"}, p
 for bad in ({"passages": ok["passages"][:3]}, {"passages": [{"host": "bob", "text": "hi"}] * 12}):
     try: write.clean(bad, info); raise SystemExit("accepted a bad script")
     except ValueError: pass
@@ -39,12 +39,12 @@ first, second = request("1"), request("2")
 (write.REQUESTS / ".half").mkdir()
 seen = []
 write.research = lambda topics, focus, kind: seen.append(topics) or f
-write.produce = lambda show, findings, focus, req, paper, dry: {"id": show, "title": paper}
+write.produce = lambda show, findings, focus, req, paper, dry, **k: {"id": show, "title": paper}
 write.make("deep-dive")
 r = first()
 assert r["status"] == "done" and set(r["episodes"]) == {"en", "fr"} and r["episodes"]["fr"]["show"] == "deep-dive-fr"
 assert seen == [["P"]] and second()["status"] == "queued"
-def broken(*a): raise RuntimeError("no")
+def broken(*a, **k): raise RuntimeError("no")
 write.produce = broken
 try: write.make("deep-dive"); raise SystemExit("hid a failure")
 except RuntimeError: pass

@@ -28,10 +28,10 @@ DEFAULT_SHOWS = {
         "hosts": ["paul", "claire"], "minutes": 8},
     "deep-dive-en": {"title": "Deep Dive", "language": "en",
         "description": "One paper or concept, explained slowly and in depth.",
-        "topics": [], "hosts": ["arthur", "savannah"], "minutes": 22},
+        "topics": [], "hosts": ["arthur", "savannah"], "minutes": 24},
     "deep-dive-fr": {"title": "Plongée", "language": "fr",
         "description": "Un article ou un concept, expliqué lentement et en détail.",
-        "topics": [], "hosts": ["hugo", "claire"], "minutes": 22},
+        "topics": [], "hosts": ["hugo", "claire"], "minutes": 24},
 }
 
 

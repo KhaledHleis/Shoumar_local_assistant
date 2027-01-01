@@ -589,7 +589,14 @@ def request_episode(a):
     # only links he sent himself, never one the model made up
     if not bare or not any(who == "Khaled" and bare in t for who, t in history):
         raise ValueError("I can only use a link you sent me. Please send it again")
-    return episode_added(*papers.add_link(REQUESTS_DIR, url, a.get("note") or ""))
+    try:
+        return episode_added(*papers.add_link(REQUESTS_DIR, url, a.get("note") or ""))
+    except papers.PaperError as e:
+        if not e.blocked:
+            raise
+        req = podcast.wait_for_pdf(e.title, url, a.get("note") or "")
+        return (f"📄 I can't read the full text of {req['title']} there. Could you download the PDF and send it to me "
+                "here? The episode waits for it.")
 
 
 def suggest_episode(a):
@@ -622,13 +629,13 @@ def cancel_episode(a):
 def episode_listing():
     return "\n".join(f"{r['id']} | {r['show']}, {podcast.when(r)} | {r['title']} | "
                      f"his note: {' '.join(r.get('note', '').split()) or '(none)'}"
-                     for r in papers.waiting(REQUESTS_DIR)) or "(none)"
+                     for r in papers.waiting(REQUESTS_DIR) + papers.need_pdf(REQUESTS_DIR)) or "(none)"
 
 
 def episode_overview():
     """The /episodes command: what is waiting, when shows come out, and the latest episodes."""
     waiting = "\n".join(f"🎙 {r['title']} ({r['show']}, {podcast.when(r)})" + (f"\n    {r['note']}" if r.get("note") else "")
-                        for r in papers.waiting(REQUESTS_DIR)) or "No episodes waiting."
+                        for r in papers.waiting(REQUESTS_DIR) + papers.need_pdf(REQUESTS_DIR)) or "No episodes waiting."
     plans = podcast.schedule()
     days = "\n".join(f"{name}: " + (f"{podcast.days_text(plans[name])}, by {plans[name]['time']}" if name in plans
                                     else "only when you ask") for name in podcast_chat.PROGRAMS)
@@ -672,7 +679,7 @@ def run_podcast_news():
         call("sendMessage", chat_id=CHAT_ID, text=text)  # if it fails, the file stays for the next round
         os.remove(path)
         add_history("Shoumar", text[:600])
-        if not item.get("failed"):
+        if item.get("title"):  # an episode, not a problem or a question
             ask_later(item)
 
 
@@ -688,6 +695,9 @@ def receive_file(doc, caption):
         url = f"https://api.telegram.org/file/bot{TOKEN}/{urllib.parse.quote(path)}"
         with urllib.request.urlopen(url, timeout=70) as r:
             data = r.read(MAX_TELEGRAM_FILE + 1)
+        req = podcast.give_pdf(data, name, caption)
+        if req:
+            return f"🎙 Thank you, that's the one I was waiting for: {req['title']}, {podcast.when(req)}"
         return episode_added(*papers.add_pdf(REQUESTS_DIR, data, name, caption))
     except papers.PaperError as e:
         return f"✗ I couldn't use {name}: {e}."
@@ -774,7 +784,7 @@ Rules:
 - Ideas: his ideas are not tasks. When he shares an idea, save it with add_idea, never on the todo list, and don't ask when he will do it. A new thought that builds on an existing idea (an extra feature, a variation, a spin-off) is its own idea: use add_idea with parent set. Use update_idea only for details or corrections of the same idea. When he says he is free or bored, or asks what to do, suggest one or two of his ideas. Put one on the todo list only if he asks.
 - Check-ins: you can message him first. Schedule them to follow up on something (after a task, a date, an exam) without being asked. Also keep about one casual one ("random": true) pending within the next few days. Respect it if he wants fewer.
 - """ + CHECKIN_RULES + """
-- Podcast: when he sends a link to a paper (arXiv, a DOI, a journal, a PDF), even with no other words, or asks for an episode about a linked page, use request_episode. This counts as him clearly asking. Don't use it for other links, or when he only asks a question about one. You can't open links or read the papers yourself, so never describe what is in them. PDFs he sends as files are queued without you. When he then says what the episode should cover, put it in the note with update_episode, keeping what the note already says. Don't promise when an episode will be out.
+- Podcast: when he sends a link to a paper (arXiv, a DOI, a journal, a PDF), even with no other words, or asks for an episode about a linked page, use request_episode. This counts as him clearly asking. Don't use it for other links, or when he only asks a question about one. You can't open links or read the papers yourself, so never describe what is in them. PDFs he sends as files are queued without you. When a request is waiting for the PDF, he has to send the file here; remind him of it only if he asks about that episode. When he then says what the episode should cover, put it in the note with update_episode, keeping what the note already says. Don't promise when an episode will be out.
 - Podcast shows: he has three: science (English news: AI, audio, embedded systems), french (learning French) and deep-dive (one subject or paper in depth, in English and French). When he wants an episode about a subject, use suggest_episode and pick the show that fits; ask only if you really can't tell. When he says how often or when a show should come out, its length, speed or subjects, use update_show. Relative wishes start from the current value: "slower" lowers pace by about 0.4.
 - Podcast opinions: whenever he says what he thinks of an episode, or what he wants from future ones, save it with episode_feedback, with the episode's id when you can tell which one. If he also asks for a setting you can change (slower, longer, another subject), do both. You haven't heard the episodes, so don't pretend you have.
 - memory.md is only for a few core facts you need every time; put details in the vault. The lists are not part of the vault.

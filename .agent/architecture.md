@@ -126,6 +126,8 @@ timer, and the two share only files in `vault/podcast/`.
 - `suggest_episode` adds a request with `kind: "topic"` and no paper. `now: true` on any request makes it
   skip the schedule.
 - `update_show` edits `shows.json` (topics, minutes, pace) and `schedule.json` (days, time).
+- A paper that only a person can download becomes a request with status `needs_pdf`, and Shoumar asks for
+  the file. `receive_file` offers every PDF to `podcast.give_pdf`, which matches it by title or DOI and queues it.
 - `episode_feedback` appends an `OPINION` line to `vault/podcast/memory.md`, which the writer reads.
 - `run_podcast_news` sends what the writer left in `vault/podcast/news/`, outside quiet hours, without the
   model. For a new episode, `ask_later` adds a check-in for the next evening (`podcast: true`), one for

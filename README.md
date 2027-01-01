@@ -29,7 +29,7 @@ Without sudo (the bot runs under your user, and systemd starts it again about 5 
 kill "$(systemctl show -p MainPID --value shoumar)"
 ```
 
-Send `/version` on Telegram to see which code is running and since when.
+Send `/version` on Telegram to see which version is running, since when, and what is new in it.
 
 Check that it is running, and read the logs:
 
@@ -43,6 +43,8 @@ journalctl -u shoumar -n 30
 - `bot.py`: the bot
 - `papers.py`: fetches papers you send and queues them for the podcast
 - `test_papers.py`: tests for that, run with `venv312/bin/python test_papers.py`
+- `RELEASES.md`: what each version brought; Shoumar reads it to say what is new
+- `test_releases.py`: checks that file, run with `venv312/bin/python test_releases.py`
 - `morning_jazz.sh`: plays a jazz stream with a slow fade-in
 - `test_cal.py`: checks Google Calendar access
 - `try_voice.py`: makes sample WAVs of a few voices

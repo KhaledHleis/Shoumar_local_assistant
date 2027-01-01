@@ -20,8 +20,16 @@ Slash commands handled without the model: `/remember <text>`, `/say <text>`, `/v
 `/groceries`, `/todo`, `/ideas`, `/episodes`, `/version`. `/tidy` runs the nightly tidy-up now. Everything else goes to
 `ask_claude`.
 
-`VERSION` is read from git once at startup (commit, date, and whether `bot.py` has uncommitted
-changes), so it describes the running code, not the files on disk. It needs no manual bumping.
+## Versions
+
+`RELEASES.md` holds the notes of every version, newest first, and is the only source of the version
+number. `RELEASE` and `VERSION` are read from it once at startup, so they describe the running code; when
+the file has a newer version on top, `newer_version` tells him it waits for a restart.
+
+- `/version` shows the running version and its notes, without the model.
+- In chat, the prompt has only the version line. The model reads all the notes with `open_memory` and the
+  reserved name `release-notes`, which it can't write or delete.
+- Adding a version: see "Release notes" in `changing.md`.
 
 ## A chat turn: `ask_claude(text, why=None)`
 

@@ -30,6 +30,8 @@ MAX_TELEGRAM_FILE = 20 * 1024 * 1024  # bots can't download anything larger
 HISTORY_FILE = os.path.join(HERE, "history.json")
 CHECKINS_FILE = os.path.join(HERE, "checkins.json")
 TIDY_FILE = os.path.join(HERE, "last_tidy.txt")
+RELEASES_FILE = os.path.join(HERE, "RELEASES.md")
+RELEASES_NOTE = "release-notes"  # the name under which the model opens that file
 TIDY_MODEL = os.environ.get("SHOUMAR_TIDY_MODEL", "sonnet")
 TIDY_HOUR = 3                # tidy-up runs between this hour and QUIET_TO
 TIDY_MAX_DELETES = 5         # per run
@@ -47,24 +49,60 @@ except (FileNotFoundError, ValueError):
     history = []
 
 
-def code_version():
-    """Commit and date of the code, plus a note if bot.py was changed since that commit."""
-    def git(*args):
-        return subprocess.run(["git", "-C", HERE, *args], check=True, capture_output=True,
-                              text=True, timeout=10).stdout.strip()
+# ---------- Releases (RELEASES.md, written by whoever changes the code) ----------
+def releases():
+    """Every version in the release notes, newest first. Empty when the file can't be read."""
     try:
-        version = git("log", "-1", "--format=%h (%cs)")
-        if git("status", "--porcelain", "--", "bot.py", "papers.py", "podcast_chat.py"):
-            edited = datetime.datetime.fromtimestamp(os.path.getmtime(__file__), TZ)
-            version += f" + uncommitted changes from {edited:%Y-%m-%d %H:%M}"
-        return version
-    except Exception as e:
-        print("version error:", e, flush=True)
-        return "unknown"
+        with open(RELEASES_FILE, encoding="utf-8") as f:
+            parts = re.split(r"^## ", f.read(), flags=re.M)[1:]
+    except OSError as e:
+        print("release notes error:", e, flush=True)
+        return []
+    found = []
+    for part in parts:
+        head, _, notes = part.partition("\n")
+        m = re.fullmatch(r"(\d+(?:\.\d+)*) \((\d{4}-\d\d-\d\d)\): (.+)", head.strip())
+        if m:
+            found.append({"version": m[1], "date": m[2], "title": m[3], "notes": notes.strip()})
+    return found
 
 
-VERSION = code_version()  # read once at startup: the code that is running, not what is on disk now
+# read once at startup: the version that is running, not what is on disk now
+RELEASE = next(iter(releases()), {"version": "unknown", "date": "no release notes", "title": "", "notes": ""})
+VERSION = f"{RELEASE['version']} ({RELEASE['date']})"
 STARTED = datetime.datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def newer_version():
+    """The version on disk when it isn't the one running, else an empty string."""
+    found = releases()
+    return found[0]["version"] if found and found[0]["version"] != RELEASE["version"] else ""
+
+
+def version_line():
+    newer = newer_version()
+    return (f"Your version: {VERSION}, running since {STARTED}."
+            + (f" Version {newer} is installed and starts with your next restart." if newer else ""))
+
+
+def version_reply():
+    """The answer to /version."""
+    lines = [f"Version {VERSION}" + (f": {RELEASE['title']}" if RELEASE["title"] else ""),
+             f"Running since {STARTED}"]
+    if RELEASE["notes"]:
+        lines += ["", "What's new:", re.sub(r"^- ", "• ", RELEASE["notes"], flags=re.M)]
+    newer = newer_version()
+    if newer:
+        lines += ["", f"Version {newer} is installed and starts with my next restart."]
+    return "\n".join(lines)
+
+
+def release_notes():
+    """All versions, for the model."""
+    return version_line() + "\n" + "\n\n".join(
+        f"{r['version']} ({r['date']}): {r['title']}\n{r['notes']}" for r in releases())
+
+
 opened_now = set()  # notes the model has read while answering the current message
 
 
@@ -239,7 +277,13 @@ def to_trash(path):
     shutil.move(path, os.path.join(TRASH_DIR, f"{stamp}-{os.path.basename(path)}"))
 
 
+def own_note(name):
+    if slug(name) == RELEASES_NOTE:
+        raise ValueError("the release notes can only be read")
+
+
 def write_memory(a):
+    own_note(a["name"])
     name, path = slug(a["name"]), brain_file(a["name"])
     exists = os.path.exists(path)
     if exists and name not in opened_now:
@@ -263,6 +307,7 @@ def write_memory(a):
 
 
 def delete_memory(a):
+    own_note(a["name"])
     path = brain_file(a["name"])
     if not os.path.exists(path):
         return f"✗ No such note: {a['name']}"
@@ -788,6 +833,7 @@ Rules:
 - Podcast shows: he has three: science (English news: AI, audio, embedded systems), french (learning French) and deep-dive (one subject or paper in depth, in English and French). When he wants an episode about a subject, use suggest_episode and pick the show that fits; ask only if you really can't tell. When he says how often or when a show should come out, its length, speed or subjects, use update_show. Relative wishes start from the current value: "slower" lowers pace by about 0.4.
 - Podcast opinions: whenever he says what he thinks of an episode, or what he wants from future ones, save it with episode_feedback, with the episode's id when you can tell which one. If he also asks for a setting you can change (slower, longer, another subject), do both. You haven't heard the episodes, so don't pretend you have.
 - memory.md is only for a few core facts you need every time; put details in the vault. The lists are not part of the vault.
+- Your versions: when he asks what is new, what changed, or what a version brought, open the note release-notes first and answer only from it, never from memory. What's new means the version you are running, unless he asks about more. A version that waits for a restart isn't active yet, so say that.
 - Use remember only for lasting facts he states about himself, or when he asks you to remember something.
 - When you include actions, word your reply as what you are about to do ("Adding tomatoes to groceries"), never as already done: the system adds a check-mark line once it really worked.
 - Reminders are sent automatically MINUTES_HERE minutes before every timed event, with the grocery list attached when the event title contains "groceries" or "courses". To remind him of something at a certain time, create a calendar event for it.
@@ -809,7 +855,8 @@ def ask_claude(text, why=None):
     convo = "\n".join(f"{who}: {t}" for who, t in history[-8:]) or "(start of conversation)"
     prompt = (
         f"{HEADER}\nCurrent date and time: {now} (Europe/Paris).\n"
-        f"Your code version: {VERSION}, running since {STARTED}. Mention it only if he asks.\n\n"
+        f"{version_line()} Mention it only if he asks. What changed in each version is in the note "
+        f"{RELEASES_NOTE} (read it with open_memory).\n\n"
         f"Notes about him (memory.md):\n{read_note('memory.md', '(empty)')}\n\n"
         f"Grocery list (groceries.md):\n{read_note('groceries.md', '(empty)')}\n\n"
         f"To-do list (todo.md):\n{read_note('todo.md', '(empty)')}\n\n"
@@ -862,7 +909,7 @@ def ask_claude(text, why=None):
             break
         for name in dict.fromkeys(wanted):
             opened_now.add(name)
-            body = read_note(f"brain/{name}.md", "(no such note)")
+            body = release_notes() if name == RELEASES_NOTE else read_note(f"brain/{name}.md", "(no such note)")
             opened += f"\n\nOpened note {name}:\n{body}"
         opened += "\n\nThe notes you asked for are above. Now give your final JSON answer."
     done = []
@@ -1124,7 +1171,7 @@ while True:
             elif text in ("/groceries", "/todo"):
                 reply = "\n".join(open_items(text[1:])) or "The list is empty."
             elif text == "/version":
-                reply = f"Version: {VERSION}\nRunning since: {STARTED}"
+                reply = version_reply()
             elif text == "/episodes":
                 reply = episode_overview()[:4000]
             elif text == "/ideas":

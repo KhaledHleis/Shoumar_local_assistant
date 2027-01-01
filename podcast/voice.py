@@ -48,7 +48,8 @@ STYLE_PART = 0.55
 STRENGTHS = [1, 1, 0.5, 0.5, 0, 0]  # of the style, for each try
 GOOD = 0.95   # the words are right
 USABLE = 0.8  # worse than this after all tries: leave the passage out
-SHORT = (14, 0.5)  # up to so many letters, speech recognition misses names, so ask for less
+MISHEARD = 0.65  # enough when nothing was added at the end: names and Greek letters are often misheard
+SHORT = (14, 0.45)  # up to so many letters, speech recognition misses names, so ask for less
 
 
 def free_port():
@@ -203,8 +204,10 @@ def fingerprint(tts, host):
     return base64.b64encode(saved.read_bytes()).decode()
 
 
-def usable(text, s):
-    return s >= (SHORT[1] if len(letters(text)) <= SHORT[0] else USABLE)
+def usable(text, s, got):
+    if len(letters(text)) <= SHORT[0]:
+        return s >= SHORT[1]
+    return s >= USABLE or s >= MISHEARD and letters(text)[-2:] == letters(got)[-2:]
 
 
 def speak(tts, asr, passage, language, plain=False, log=print):
@@ -308,8 +311,8 @@ def render_with(server, language, passages, out, plain, log):
         for i, p in enumerate(passages):
             s, wav, got = speak(tts, asr, p, language, plain, log)
             if s < GOOD:
-                doubtful.append({"text": p["text"], "heard": got, "score": round(s, 2), "left_out": not usable(p["text"], s)})
-            if not usable(p["text"], s):
+                doubtful.append({"text": p["text"], "heard": got, "score": round(s, 2), "left_out": not usable(p["text"], s, got)})
+            if not usable(p["text"], s, got):
                 continue
             with wave.open(io.BytesIO(wav)) as w:
                 rate = w.getframerate()

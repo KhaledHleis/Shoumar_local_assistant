@@ -3,7 +3,8 @@ import array
 import voice as v
 
 assert v.score("L’année commence à Pâques !", "l'annee commence à pâques") == 1
-assert v.score("Bonjour à tous", "Bonjour à tous. Non.") < v.USABLE
+got = "Bonjour à tous mes amis. Non."
+assert not v.usable("Bonjour à tous mes amis", 0.79, got)
 long = "Franchement, je ne m'attendais pas à cette réponse, et pourtant elle est très simple !"
 assert v.score(long, long + " Non.") < v.GOOD  # stray words at the end are never accepted
 
@@ -28,7 +29,8 @@ cut = v.split_long([{"host": "a", "text": "Un deux trois ! Quatre ? " + "Cinq si
 assert len(cut) == 2 and all(len(p["text"]) <= 110 for p in cut) and [p["pause"] for p in cut] == [0.2, 1]
 assert v.split_long([{"host": "a", "text": "Court."}]) == [{"host": "a", "text": "Court."}]
 
-assert v.usable("And Mimi?", 0.62) and not v.usable("This is a longer passage.", 0.62)
+assert v.usable("And Mimi?", 0.62, "And me") and not v.usable("This is a longer passage.", 0.62, "passage")
+assert v.usable("Là, tau vaut exactement un.", 0.69, "Là tovo exactement un")
 
 long = "And this next sentence is quite long, so that both together go far past the limit of one hundred and ten."
 assert len(v.split_long([{"host": "a", "text": "Yes. " + long}])) == 1  # never a lone "Yes."

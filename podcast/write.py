@@ -282,6 +282,9 @@ def produce(show, findings, focus, request=None, paper="", dry=False):
     if (request or {}).get("minutes"):
         info = {**info, "minutes": request["minutes"]}
     say(f"Writing {show}")
+    own = re.search(r"doi\.org/(10\.\d{4,}/[^\s,;)]*[^\s,;).])", paper)
+    if own:  # the paper itself is always a source
+        findings = findings + [{"title": request["title"], "facts": [], "sources": [f"https://doi.org/{own[1]}"]}]
     prompt = script_prompt(show, info, findings, focus, request, paper)
     for attempt in (1, 2):
         try:

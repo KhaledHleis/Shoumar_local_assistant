@@ -188,29 +188,36 @@ def delivery(passage, language, strength=1.0):
     return {**body, "control_spans": spans, "control_span_follow": "reading"} if spans else body
 
 
-def names():
-    """How to say names, as {name: IPA}. The listener chooses by ear, see README.md."""
+def names(language):
+    """How to say names, as {name: (sound, spellings)}. The listener chooses by ear, see README.md."""
     try:
-        return {k: v["podcast"] for k, v in json.loads(NAMES.read_text(encoding="utf-8")).items() if v.get("podcast")}
+        said = json.loads(NAMES.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return {name: (how[language], how.get("heard", [])) for name, how in said.items() if how.get(language)}
+
+
+def find_name(name):
+    return rf"(?<!\w){re.escape(name)}(?!\w)"
 
 
 def named(text, say):
-    """The text with the names in it written as sounds, between the two marks that Zonos reads as IPA."""
-    for name, ipa in say.items():
-        text = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", lambda m: f"\ue000{ipa}\ue001", text)
+    """The text with its names as they sound: /IPA/ goes between the two marks that Zonos reads as
+    sounds, anything else is an easier spelling."""
+    for name, (sound, _) in say.items():
+        if sound[0] == sound[-1] == "/":
+            sound = f"\ue000{sound[1:-1]}\ue001"
+        text = re.sub(find_name(name), lambda m: sound, text)
     return text
 
 
 def score_named(text, got, language, say):
-    """Speech recognition writes such a name in many ways, so any one word counts as the name."""
-    best = score(text, got, language)
-    for name in say:
-        if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text):
-            best = max([best] + [score(re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", w, text), got, language)
-                                 for w in set(re.findall(r"\w+", got))])
-    return best
+    """Speech recognition doesn't know these names, so any spelling of what they should sound like is right."""
+    for name, (_, spellings) in say.items():
+        if re.search(find_name(name), text):
+            text = max([text] + [re.sub(find_name(name), w, text) for w in spellings],
+                       key=lambda t: score(t, got, language))
+    return score(text, got, language)
 
 
 def cut_off(wav):
@@ -257,7 +264,7 @@ def speak(tts, asr, passage, language, plain=False, log=print):
     takes = KIT / "takes"
     takes.mkdir(exist_ok=True)
     key = {k: passage.get(k) for k in ("host", "text", "style", "pace", "stress")}
-    said = [t for t in [named(passage["text"], names())] if t != passage["text"]]
+    said = [t for t in [named(passage["text"], names(language))] if t != passage["text"]]
     key = hashlib.sha256(json.dumps([2, key, *said, language, plain, HOSTS[passage["host"]], BASE, STYLES, RATE, HOST_STYLE],
                                     sort_keys=True).encode()).hexdigest()[:24]
     for old in takes.glob("*.wav"):
@@ -278,7 +285,7 @@ def try_takes(tts, asr, passage, language, plain, log):
     body = {"text": passage["text"], "language": {"en": "en_us", "fr": "fr_fr"}.get(language, language),
             "stream": False, "format": "wav", "speaker_mode": "embedding",
             "speaker_embedding_base64": fingerprint(tts, passage["host"])}
-    say = names()
+    say = names(language)
     sounds = {**passage, "text": named(passage["text"], say)}
     best, best_rank = (-1, b"", ""), -9
     for n, (strength, after) in enumerate([(0, ""), (0, " ...")] * 3 if plain else TRIES):

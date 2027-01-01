@@ -85,10 +85,12 @@ comes out right is left out and reported. Both models run only while an episode 
   by their abrupt ending and they are spoken again, with " ..." added, which makes it much rarer.
 - `stress` needs the server's `--laci-heads` and `control_span_follow: "reading"`. Without them the
   emphasis lands at a guessed moment, usually on the wrong word.
-- Names: `vault/podcast/names.json`, `{name: {"podcast": IPA, "shoumar": IPA}}`, says how a name sounds.
-  Zonos reads IPA between U+E000 and U+E001, which needs `backbone-ptq-edit.gguf`; it speaks normal text
-  exactly like `backbone-ptq.gguf`. `shoumar` is for the bot's own voice (Kokoro), with stress marks. Let the
-  listener choose by ear, because speech recognition can't tell.
+- Names: `vault/podcast/names.json` says how a name sounds: `{name: {"en", "fr", "shoumar", "heard"}}`. `en`
+  and `fr` are IPA between slashes, or an easier spelling, which the French voices often need. `heard` lists
+  how speech recognition may write it, to keep only clear takes. `shoumar` is IPA with stress marks for the
+  bot's own voice (Kokoro). Let the listener choose by ear, because speech recognition can't tell.
+  Zonos reads IPA between U+E000 and U+E001, which needs `backbone-ptq-edit.gguf`. That file speaks normal
+  text exactly like `backbone-ptq.gguf`.
 - Every request carries a speaking rate, and the style covers only the first 55% of a passage.
   Without these two, short lines in the cloned French voices run on into made-up words.
 - Measured on this laptop: 0.39 s of work per second of speech on the GPU (GeForce MX130), 0.74 s on

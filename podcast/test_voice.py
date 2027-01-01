@@ -53,9 +53,9 @@ pcm = array.array("h", [0] * 500 + [5000] * 200 + [0] * 900).tobytes()
 assert len(v.trim(pcm, rate)) // 2 == 50 + 200 + 110
 assert v.trim(bytes(200), rate) == bytes(200)
 # names are said as the listener chose
-say = {"Khaled": "xa"}
-assert v.named("Khaled, and Khaledi.", say) == "\ue000xa\ue001, and Khaledi."
-assert v.score_named("A paper by Khaled, in Brest.", "A paper by Hallid in Brest.", "en", say) == 1
-assert v.score_named("A paper by Khaled, in Brest.", "A tree by Hallid in Brest.", "en", say) < 0.95
+say = {"Khaled": ("/xa/", ["Halid", "Khalid"]), "Hleis": ("Hoolayss", ["Hulace"])}
+assert v.named("Khaled Hleis, and Khaledi.", say) == "\ue000xa\ue001 Hoolayss, and Khaledi."
+assert v.score_named("A paper by Khaled Hleis.", "A paper by Halid Hulace.", "en", say) == 1
+assert v.score_named("A paper by Khaled Hleis.", "A paper by Calidoulet.", "en", say) < 0.95
 assert v.score_named("A paper by him.", "A paper by her.", "en", say) == v.score("A paper by him.", "A paper by her.")
 print("all voice checks passed")

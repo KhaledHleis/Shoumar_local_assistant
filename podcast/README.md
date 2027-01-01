@@ -57,12 +57,19 @@ web access. Scripts and findings are kept in `podcast_media/scripts/`. `PODCAST_
 ## Voices
 
 `voice.py` takes a list of passages: text, `style` (see `STYLES`), `pace`, `stress` (words to
-emphasise) and `pause`. It speaks each one with Zonos3-Mini on the CPU, has Qwen3-ASR listen to the
+emphasise) and `pause`. It speaks each one with Zonos3-Mini on the GPU (or on the CPU when that fails), has Qwen3-ASR listen to the
 result, and tries again when the words are wrong, with less and less style. A passage that never
 comes out right is left out and reported. Both models run only while an episode is being made.
 
 - Every request carries a speaking rate, and the style covers only the first 55% of a passage.
   Without these two, short lines in the cloned French voices run on into made-up words.
+- Measured on this laptop: 0.39 s of work per second of speech on the GPU (GeForce MX130), 0.74 s on
+  the CPU, plus the word check. The GPU build is in `gpu/build` of the voices folder, made by
+  `gpu/build.sh` with CUDA 12.9 and `CMAKE_CUDA_ARCHITECTURES=50`. It runs even when `nvidia-smi`
+  reports a version mismatch after a driver update.
+- Good takes are kept three days in `takes/`, so an interrupted or corrected episode only speaks what
+  is missing. Publishing the same title again replaces the episode.
+- The word check turns digits into words first, because speech recognition writes "3.1%".
 - Voice fingerprints are saved in `fingerprints/`. Making one takes about 8 s, so sending the clip
   with every passage would make an episode several times slower.
 - The style controls exist only in Zyphra's own server, not in llama.cpp, so it is compiled from

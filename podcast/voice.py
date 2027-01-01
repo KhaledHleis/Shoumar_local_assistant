@@ -11,6 +11,7 @@ import unicodedata, urllib.request, wave
 
 KIT = pathlib.Path(os.path.expanduser(os.environ.get("PODCAST_VOICES", "~/.cache/shoumar-tts")))
 ZONOS = KIT / "z3/src/servers/ggml/build/zonos3-server"
+ZONOS_GPU = KIT / "gpu/build/zonos3-server"  # twice as fast; the CPU takes over if it fails
 LLAMA = KIT / "llama/llama-b13880/llama-server"
 THREADS = os.environ.get("PODCAST_THREADS", "4")
 
@@ -116,6 +117,8 @@ def number(n, language):
 def spoken(text, language):
     """Digits as words: speech recognition writes "3.1%" for what the script spells out."""
     percent, point = (" pour cent", "virgule") if language == "fr" else (" percent", "point")
+    if language == "en":
+        text = re.sub(r"(met|lit|cent|fib)re(s?)\b", r"\1er\2", text)  # British and American spelling
     text = re.sub(r"(?<=\d)[,\u202f\u00a0 ](?=\d{3}(?!\d))", "", text).replace("%", percent)
 
     def words(m):
@@ -265,7 +268,8 @@ def split_long(passages, limit=110):
     for p in passages:
         parts = [""]
         for sentence in re.split(r"(?<=[.!?…])\s+(?=[\wÀ-ÿ«\"“])", p["text"].strip()):
-            if parts[-1] and len(parts[-1]) + len(sentence) > limit:
+            # a lone "Yes." comes out silent, so short starts keep company
+            if len(parts[-1]) > 24 and len(parts[-1]) + len(sentence) > limit:
                 parts.append("")
             parts[-1] = f"{parts[-1]} {sentence}".strip()
         for i, text in enumerate(parts):
@@ -283,10 +287,20 @@ def render(script, out, plain=False, log=log_now):
     for p in passages:
         if p["host"] not in HOSTS or p.get("style", "neutral") not in STYLES:
             raise ValueError(f"unknown host or style: {p['host']} {p.get('style')}")
+    for server in [[ZONOS_GPU, "--gpu"]] * ZONOS_GPU.exists() + [[ZONOS, "--cpu"]]:
+        try:
+            return render_with(server, language, passages, out, plain, log)
+        except (RuntimeError, OSError) as e:
+            if server[1] == "--cpu":
+                raise
+            log(f"  the GPU failed, going on with the CPU: {e}")
+
+
+def render_with(server, language, passages, out, plain, log):
     start, pcm, rate, doubtful = time.time(), b"", 44100, []
     segments = []
     a, b = free_port(), free_port()
-    with running([ZONOS, KIT / "z3/gguf/backbone-ptq.gguf", "--cpu", "--host", "127.0.0.1", "--port", a,
+    with running([server[0], KIT / "z3/gguf/backbone-ptq.gguf", server[1], "--host", "127.0.0.1", "--port", a,
                   "--batch", "1", "--zac-threads", "1"],
                  a, "/v2/capabilities") as tts, \
          running([LLAMA, "-m", KIT / "asr/Qwen3-ASR-0.6B-Q8_0.gguf", "-mm", KIT / "asr/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",

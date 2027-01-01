@@ -30,6 +30,10 @@ assert v.split_long([{"host": "a", "text": "Court."}]) == [{"host": "a", "text":
 
 assert v.usable("And Mimi?", 0.62) and not v.usable("This is a longer passage.", 0.62)
 
+long = "And this next sentence is quite long, so that both together go far past the limit of one hundred and ten."
+assert len(v.split_long([{"host": "a", "text": "Yes. " + long}])) == 1  # never a lone "Yes."
+assert v.score("sixty centimetres", "60 centimeters") == 1
+
 rate = 1000
 pcm = array.array("h", [0] * 500 + [5000] * 200 + [0] * 900).tobytes()
 assert len(v.trim(pcm, rate)) // 2 == 50 + 200 + 50

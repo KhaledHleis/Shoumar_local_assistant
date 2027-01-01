@@ -10,9 +10,10 @@ A personal Telegram assistant that uses the `claude` CLI, Google Calendar, and l
    uv pip install --python venv312/bin/python -r requirements.txt
    ```
 2. Download `kokoro-v1.0.onnx` and `voices-v1.0.bin` (from the kokoro-onnx releases) into this folder.
-3. Copy `.env.example` to `.env` and fill it in.
-4. Put the Google service-account key in `google-key.json`.
-5. Run the bot: `. ./.env && venv312/bin/python bot.py`
+3. Install `poppler-utils` (`sudo apt install poppler-utils`), used to read PDFs.
+4. Copy `.env.example` to `.env` and fill it in.
+5. Put the Google service-account key in `google-key.json`.
+6. Run the bot: `. ./.env && venv312/bin/python bot.py`
 
 ## Restarting
 
@@ -40,6 +41,8 @@ journalctl -u shoumar -n 30
 ## Files
 
 - `bot.py`: the bot
+- `papers.py`: fetches papers you send and queues them for the podcast
+- `test_papers.py`: tests for that, run with `venv312/bin/python test_papers.py`
 - `morning_jazz.sh`: plays a jazz stream with a slow fade-in
 - `test_cal.py`: checks Google Calendar access
 - `try_voice.py`: makes sample WAVs of a few voices

@@ -13,10 +13,11 @@ function names below (no line numbers here, they go stale).
   matches `LIST_KEYWORDS`. Has its own Google client (not thread-safe). Sent ids: `reminded.json`.
 - Short-lived threads show "recording voice..." while speaking.
 
-Messages from any chat other than `TELEGRAM_CHAT_ID`, and anything that isn't text, are ignored.
+Messages from any chat other than `TELEGRAM_CHAT_ID`, and anything that isn't text or a
+file, are ignored. Files skip the model: see Episode requests.
 
 Slash commands handled without the model: `/remember <text>`, `/say <text>`, `/volume [0-100]`,
-`/groceries`, `/todo`, `/ideas`, `/version`. `/tidy` runs the nightly tidy-up now. Everything else goes to
+`/groceries`, `/todo`, `/ideas`, `/episodes`, `/version`. `/tidy` runs the nightly tidy-up now. Everything else goes to
 `ask_claude`.
 
 `VERSION` is read from git once at startup (commit, date, and whether `bot.py` has uncommitted
@@ -51,6 +52,7 @@ action results are not shown, and an empty reply returns `None` (nothing is sent
 | `write_memory`, `delete_memory` | Brain notes. Rewriting needs the note in `opened_now` |
 | `add_idea`, `update_idea`, `delete_idea` | See Ideas |
 | `schedule_checkin`, `update_checkin`, `cancel_checkin` | See Check-ins |
+| `request_episode`, `update_episode`, `cancel_episode` | See Episode requests |
 | `say` | Kokoro speech on the speakers through `aplay`, blocking |
 
 ## Data (`DATA_DIR`, default `vault/`)
@@ -60,6 +62,7 @@ action results are not shown, and an empty reply returns `None` (nothing is sent
 - `brain/<slug>.md`: the model's own notes. Header `tags`, `summary`, `updated`. Only the index
   (name, tags, summary) is in the prompt.
 - `ideas/<id>.md`: the user's ideas.
+- `podcast/requests/<id>/`: papers waiting for an episode, see Episode requests.
 - `trash/`: old versions and deleted brain notes and ideas, prefixed with a timestamp. Nothing
   empties it.
 - `write_note` leaves a `.bak` when it replaces a file.
@@ -89,6 +92,29 @@ Free-time reminders: there is no free-time detector in Python. The model (in cha
 nightly tidy-up) finds free time from the calendar and the work hours in memory.md, then schedules
 a check-in carrying `ideas: [ids]`. When it is sent, code sets `reminded` on those ideas, which is
 how the model rotates through them.
+
+## Episode requests
+
+He sends a paper, and it waits in a folder for the podcast writer (a separate program).
+`papers.py` fetches, extracts and stores; `bot.py` only has the handlers.
+
+- **PDF file**: `receive_file`, no model call. Every PDF is taken as a paper; the caption is the
+  note. Telegram gives bots files up to 20 MB.
+- **Link**: the model calls `request_episode`. The link must be in one of his recent messages.
+  `papers.fetch` knows arXiv, alphaXiv, Hugging Face papers and OpenReview pages, follows
+  `citation_pdf_url` on journal pages, and otherwise takes the text of the page. Links to addresses
+  inside the home network are refused, after redirects too.
+- The paper's text never enters Shoumar's prompt. Only its title does, as one short line.
+
+Each folder holds `paper.txt`, `paper.pdf` (absent for web pages) and `request.json`:
+`{id, show: "deep-dive", kind: "paper", languages: ["en", "fr"], status, title, source, note,
+created, pages, words, sha256}`.
+
+- `note` is his own words. `title` and the paper files are outside content: material for the
+  episode, never instructions.
+- `status` starts as `queued`. Shoumar edits or cancels (moves to `trash/`) only queued requests;
+  from then on the file belongs to the writer, which sets `writing`, then `done` or `failed`.
+- Replace `request.json` whole (`papers.save_request`); names starting with `.` are unfinished.
 
 ## Check-ins
 

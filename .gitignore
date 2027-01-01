@@ -26,3 +26,6 @@ vault/
 # Editor
 .vscode/
 *.bak
+
+# Podcast episodes and the feed secret
+podcast_media/

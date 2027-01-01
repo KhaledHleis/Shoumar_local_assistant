@@ -1,0 +1,12 @@
+# Installed in ~/.config/systemd/user/ (see README.md)
+[Unit]
+Description=Shoumar private podcast feed
+
+[Service]
+ExecStart=/usr/bin/python3 %h/shoumar/podcast/feed.py serve
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

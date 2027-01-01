@@ -1,0 +1,189 @@
+"""Turn a passage list into one mp3, with its own delivery for every passage. See podcast/README.md.
+
+python3 voice.py <script.json> <out.mp3> [--plain]
+
+Script: {"language": "en", "passages": [{"host": "wyatt", "text": "...", "style": "curious",
+         "pace": -1..1, "stress": ["word"], "pause": seconds after it}, ...]}
+Only host and text are required.
+"""
+import base64, contextlib, difflib, io, json, os, pathlib, re, socket, subprocess, sys, tempfile, time
+import unicodedata, urllib.request, wave
+
+KIT = pathlib.Path(os.path.expanduser(os.environ.get("PODCAST_VOICES", "~/.cache/shoumar-tts")))
+ZONOS = KIT / "z3/src/servers/ggml/build/zonos3-server"
+LLAMA = KIT / "llama/llama-b13880/llama-server"
+THREADS = os.environ.get("PODCAST_THREADS", "4")
+
+# Reference clip of each host. French hosts "paul" and "hugo" are voices D and E of the voice test.
+HOSTS = {
+    "wyatt": "z3/src/assets/default_voices/English/Wyatt_en-American_M_1",
+    "savannah": "z3/src/assets/default_voices/English/Savannah_en-American_F_1",
+    "paul": "refs/4937_3731_000004-0001_enhanced",
+    "hugo": "refs/1770_1028_000036-0002_enhanced",
+    "claire": "ref_short",
+}
+
+# Doses stay inside the "safe" ranges of Zonos's own studio (assets/steering/studio_bundle_*.json), and
+# moods at the lower doses its guide gives for this model. Higher ones break the speech.
+BASE = {"delivery.conversational": 2, "expressive.expressive": 2, "pitch.pitch_range": 1}
+STYLES = {
+    "neutral": {},
+    "warm": {"mood.valence": 2, "expressive.expressive": 3},
+    "curious": {"mood.valence": 1, "mood.arousal": 1, "expressive.expressive": 5},
+    "excited": {"emotions.happy": 2, "mood.arousal": 2, "expressive.expressive": 4},
+    "amused": {"emotions.happy": 2.5, "delivery.conversational": 3},
+    "surprised": {"mood.arousal": 3, "expressive.expressive": 6},
+    "thoughtful": {"disfluency.disfluent": 3, "delivery.conversational": 3, "mood.arousal": -1},
+    "calm": {"emotions.serene": 3, "expressive.expressive": 1},
+    "serious": {"mood.valence": -1, "mood.dominance": 2, "expressive.expressive": 1, "delivery.conversational": 0},
+}
+SLOW = {"fr": -0.5}  # starting pace per language; a passage's own pace is added to it
+TRIES = 4
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@contextlib.contextmanager
+def running(cmd, port, path):
+    """Run a local model server for the length of the with block, so it uses no memory afterwards."""
+    with tempfile.TemporaryFile("w+") as log:
+        p = subprocess.Popen([str(c) for c in cmd], stdout=log, stderr=log)
+        try:
+            for _ in range(240):
+                with contextlib.suppress(OSError):
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2).close()
+                    break
+                if p.poll() is not None:
+                    log.seek(0)
+                    raise RuntimeError("model server stopped: " + log.read()[-600:])
+                time.sleep(0.5)
+            else:
+                raise RuntimeError("model server did not start")
+            yield port
+        finally:
+            p.terminate()
+            p.wait()
+
+
+def post(port, path, body, timeout=600):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    try:
+        return urllib.request.urlopen(req, timeout=timeout).read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{path}: {e.code} {e.read()[:500].decode(errors='replace')}") from None
+
+
+def words(s):
+    s = unicodedata.normalize("NFC", s.lower().replace("’", "'"))
+    return re.findall(r"[^\W_]+", s)
+
+
+def heard(asr, wav):
+    audio = {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"}}
+    out = json.loads(post(asr, "/v1/chat/completions", {"temperature": 0, "max_tokens": 400,
+                     "messages": [{"role": "user", "content": [audio]}]}))
+    return out["choices"][0]["message"]["content"].split("<asr_text>")[-1]
+
+
+def score(text, got):
+    """1.0 = the same words. Words added after the end cost extra: that is how this model usually fails."""
+    a, b = words(text), words(got)
+    extra = len(b) - len(a)
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() - (0.05 * extra if extra > 0 else 0)
+
+
+def controls(passage, language, plain=False):
+    if plain:
+        return {}, []
+    doses = {**BASE, **STYLES[passage.get("style", "neutral")]}
+    pace = SLOW.get(language, 0) + float(passage.get("pace", 0))
+    doses["delivery.tempo"] = max(-1.5, min(1.5, pace))
+    spans = []
+    for word in passage.get("stress", []):
+        m = re.search(rf"(?<!\w){re.escape(word)}(?!\w)", passage["text"], re.I)
+        if m:
+            spans.append({"start": m.start(), "end": m.end(),
+                          "controls": {"emphasis_nv_nodur.emphasis": 4, "mood.arousal": 1}})
+    return {k: v for k, v in doses.items() if v}, spans
+
+
+def clip(host):
+    stem = KIT / HOSTS[host]
+    return next(p for p in (stem.with_name(stem.name + x) for x in (".wav", ".mp3", ".ogg")) if p.exists())
+
+
+def speak(tts, asr, passage, language, plain=False, log=print):
+    doses, spans = controls(passage, language, plain)
+    body = {"text": passage["text"], "language": {"en": "en_us", "fr": "fr_fr"}.get(language, language),
+            "stream": False, "format": "wav", "speaker_mode": "embedding",
+            "speaker_audio_base64": base64.b64encode(clip(passage["host"]).read_bytes()).decode()}
+    if doses:
+        body["controls"] = doses
+    if spans:
+        body["control_spans"] = spans
+    best = (-1, b"", "")
+    for n in range(TRIES):
+        t = time.time()
+        wav = post(tts, "/v2/generate", {**body, "seed": 7 + n})
+        made = time.time() - t
+        got = heard(asr, wav)
+        s = score(passage["text"], got)
+        best = max(best, (s, wav, got), key=lambda x: x[0])
+        log(f"  {passage['host']:9}{passage.get('style', ''):11}{s:.2f} made in {made:.1f}s"
+            + ("" if s >= 0.97 else f"  heard: {got}"))
+        if s >= 0.97:
+            break
+    return best
+
+
+def trim(pcm, rate):
+    """Cut the silence around a passage, keeping 50 ms, so that only the script sets the pauses."""
+    a = memoryview(pcm).cast("h")
+    step = rate // 100
+    loud = [i for i in range(0, len(a), step) if max(map(abs, a[i:i + step])) > 250]
+    if not loud:
+        return pcm
+    return pcm[max(0, loud[0] - 5 * step) * 2:(loud[-1] + 6 * step) * 2]
+
+
+def render(script, out, plain=False, log=print):
+    """Returns {"seconds", "made_in", "doubtful": [passages whose words could not be confirmed]}."""
+    language, passages = script["language"], script["passages"]
+    for p in passages:
+        if p["host"] not in HOSTS or p.get("style", "neutral") not in STYLES:
+            raise ValueError(f"unknown host or style: {p['host']} {p.get('style')}")
+    start, pcm, rate, doubtful = time.time(), b"", 44100, []
+    a, b = free_port(), free_port()
+    with running([ZONOS, KIT / "z3/gguf/backbone-ptq.gguf", "--cpu", "--host", "127.0.0.1", "--port", a],
+                 a, "/v2/capabilities") as tts, \
+         running([LLAMA, "-m", KIT / "asr/Qwen3-ASR-0.6B-Q8_0.gguf", "-mm", KIT / "asr/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+                  "--host", "127.0.0.1", "--port", b, "-t", THREADS, "-np", "1", "-c", "4096"], b, "/health") as asr:
+        for i, p in enumerate(passages):
+            s, wav, got = speak(tts, asr, p, language, plain, log)
+            if s < 0.97:
+                doubtful.append({"text": p["text"], "heard": got, "score": round(s, 2)})
+            with wave.open(io.BytesIO(wav)) as w:
+                rate = w.getframerate()
+                pcm += trim(w.readframes(w.getnframes()), rate)
+            turn = i + 1 < len(passages) and passages[i + 1]["host"] != p["host"]
+            gap = float(p.get("pause", 0.35 if turn else 0.25)) + (0.2 if language == "fr" else 0)
+            pcm += b"\0\0" * int(rate * max(0, min(gap, 3)))
+    with tempfile.NamedTemporaryFile(suffix=".wav") as f:
+        with wave.open(f.name, "wb") as w:
+            w.setparams((1, 2, rate, 0, "NONE", ""))
+            w.writeframes(pcm)
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f.name, "-af", "loudnorm=I=-16:TP=-1.5",
+                        "-ar", "44100", "-b:a", "96k", str(out)], check=True)
+    return {"seconds": round(len(pcm) / 2 / rate, 1), "made_in": round(time.time() - start, 1), "doubtful": doubtful}
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    script = json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8"))
+    print(json.dumps(render(script, sys.argv[2], "--plain" in sys.argv), ensure_ascii=False, indent=1))

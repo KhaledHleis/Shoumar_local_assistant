@@ -1,0 +1,43 @@
+"""Checks the feed server on a temporary folder: python3 test_feed.py"""
+import http.client, os, pathlib, subprocess, tempfile, threading, xml.etree.ElementTree as ET
+tmp = tempfile.mkdtemp()
+os.environ.update(SHOUMAR_DATA=tmp + "/vault", PODCAST_MEDIA=tmp + "/media", PODCAST_HOST="example.test", PODCAST_PORT="0")
+import feed, http.server
+
+mp3 = pathlib.Path(tmp, "a.mp3")
+subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=3", str(mp3)], check=True)
+e = feed.add_episode("science", mp3, "Tom & Jerry's <test>", "See https://example.org/a?b=1&c=2.\n\nBye ]]> <b>")
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), feed.Handler)
+srv.token, srv.base = feed.token(), "https://example.test/" + feed.token()
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
+def get(path, method="GET", **headers):
+    c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+    c.request(method, path, headers={k.replace("_", "-"): v for k, v in headers.items()})
+    r = c.getresponse()
+    return r.status, r.read(), r.headers
+
+
+t, data = "/" + srv.token, mp3.read_bytes()
+ep = f"{t}/science/{e['file']}"
+status, body, _ = get(t + "/science/feed.xml")
+item = ET.fromstring(body).find("channel/item")
+assert status == 200 and item.find("title").text == "Tom & Jerry's <test>"
+assert 'href="https://example.org/a?b=1&amp;c=2"' in item.find("description").text
+assert int(item.find("enclosure").get("length")) == len(data)
+assert item.find("enclosure").get("url").endswith(e["file"])
+assert get(ep)[:2] == (200, data)
+s, b, h = get(ep, Range="bytes=100-199")
+assert (s, b, h["Content-Range"]) == (206, data[100:200], f"bytes 100-199/{len(data)}")
+assert get(ep, Range="bytes=-50")[:2] == (206, data[-50:])
+assert get(ep, Range="bytes=100-")[:2] == (206, data[100:])
+assert get(ep, Range=f"bytes={len(data)}-")[0] == 416
+s, b, h = get(ep, "HEAD")
+assert (s, b, h["Content-Length"]) == (200, b"", str(len(data)))
+for bad in ("/", "/science/feed.xml", "/wrong/science/feed.xml", t, t + "/", t + "/nope/feed.xml",
+            t + "/science/episodes.json", t + "/science/..%2fsecret", t + "/../secret", t + "/..%2f/secret",
+            t + "/science/cover.png", f"/{srv.token}x/science/feed.xml", "//science/feed.xml", "/%ff/science/feed.xml"):
+    assert get(bad)[0] == 404, bad
+assert (feed.MEDIA / "secret").stat().st_mode & 0o777 == 0o600
+print("all feed checks passed")

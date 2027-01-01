@@ -1,5 +1,5 @@
 """Shoumar's side of the podcasts. No network, no model, nothing touches the real bot or vault."""
-import contextlib, datetime, io, json, os, tempfile, unittest
+import types, contextlib, datetime, io, json, os, tempfile, unittest
 from unittest import mock
 import papers
 from test_papers import PDF, load_bot, make_pdf
@@ -109,6 +109,19 @@ class Chat(unittest.TestCase):
         self.assertEqual((req["status"], req["note"]), ("queued", "the maths\nstart with noise"))
         self.assertTrue(os.path.exists(os.path.join(self.bot.REQUESTS_DIR, req["id"], "paper.txt")))
         self.assertIsNone(self.p.give_pdf(PDF, "a.pdf"))
+
+    def test_names_in_shoumars_voice(self):
+        made = []
+        fake = types.SimpleNamespace(phonemize=lambda text, lang: text.replace("Khaled", "kald").replace("'s", "z"))
+        self.bot.tts = types.SimpleNamespace(tokenizer=fake, create=lambda text, **k: made.append((text, k)))
+        self.bot.voiced("Hi Khaled")  # nothing chosen yet
+        path = os.path.join(self.bot.DATA_DIR, "podcast", "names.json")
+        with open(path, "w") as f:
+            json.dump({"Khaled": {"shoumar": "xalid"}}, f)
+        self.bot.voiced("Hi Khaled, Khaled's bus is late")
+        self.bot.voiced("No name here")
+        self.assertEqual([m[0] for m in made], ["Hi Khaled", "Hi xalid, xalidz bus is late", "No name here"])
+        self.assertEqual([bool(m[1].get("is_phonemes")) for m in made], [False, True, False])
 
     def test_news_about_papers(self):
         text = self.p.news_text({"need_pdf": "Deep Cables", "url": "https://x.org"})

@@ -535,13 +535,28 @@ tts = Kokoro(os.path.join(HERE, "kokoro-v1.0.onnx"),
 speak_lock = threading.RLock()  # one sentence at a time; re-entrant for the stop handler
 
 
+def voiced(text):
+    """Speech for a text as (samples, rate). Names in vault/podcast/names.json are said as written there."""
+    try:
+        with open(os.path.join(DATA_DIR, "podcast", "names.json"), encoding="utf-8") as f:
+            names = {k: v["shoumar"] for k, v in json.load(f).items() if v.get("shoumar") and k in text}
+    except (OSError, ValueError):
+        names = {}
+    if not names:
+        return tts.create(text, voice="af_heart", lang="en-us")
+    sounds = tts.tokenizer.phonemize(text, "en-us")
+    for name, ipa in names.items():
+        sounds = re.sub(rf"(?<!\w){re.escape(tts.tokenizer.phonemize(name, 'en-us').strip())}(?=z?(?!\w))", ipa, sounds)
+    return tts.create(sounds, voice="af_heart", lang="en-us", is_phonemes=True)
+
+
 def send_voice_note(text):
     """Telegram voice message, with the words as its caption."""
     spoken = re.sub(r"[^\w\s.,!?;:'’()%€$-]+", "", text).strip()
     call("sendChatAction", chat_id=CHAT_ID, action="record_voice")
     with tempfile.NamedTemporaryFile(suffix=".ogg") as tmp:
         with speak_lock:
-            samples, rate = tts.create(spoken, voice="af_heart", lang="en-us")
+            samples, rate = voiced(spoken)
         sf.write(tmp.name, samples, rate, format="OGG", subtype="OPUS")
         with open(tmp.name, "rb") as f:
             audio = f.read()
@@ -585,7 +600,7 @@ def say(a):
     threading.Thread(target=show_speaking, args=(done,), daemon=True).start()
     try:
         with speak_lock, tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
-            samples, rate = tts.create(text, voice="af_heart", lang="en-us")
+            samples, rate = voiced(text)
             samples = samples / max(abs(samples).max(), 1e-6) * 0.99  # full volume
             sf.write(tmp.name, samples, rate)
             subprocess.run(["aplay", "-q", tmp.name], check=True,

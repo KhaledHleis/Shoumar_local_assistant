@@ -49,6 +49,7 @@ STYLE_PART = 0.55
 # Each try: how much of the style, and what follows the text. The model often stops before the last
 # sound has died away; the dots make that rarer, and the other tries have a new seed.
 TRIES = [(1, ""), (1, " ..."), (1, " ..."), (0.5, " ..."), (0.5, ""), (0, " ..."), (0, "")]
+NAMES = pathlib.Path(__file__).resolve().parent.parent / "vault/podcast/names.json"
 ESCAPE = r"[=;#\\]"  # what ffmpeg's metadata files need escaped
 # Silences in seconds, when the script doesn't give one. Listeners need time to follow.
 GAPS = {"sentence": 0.45, "turn": 0.55, "slow": 0.3, "section": 0.9}
@@ -187,6 +188,31 @@ def delivery(passage, language, strength=1.0):
     return {**body, "control_spans": spans, "control_span_follow": "reading"} if spans else body
 
 
+def names():
+    """How to say names, as {name: IPA}. The listener chooses by ear, see README.md."""
+    try:
+        return {k: v["podcast"] for k, v in json.loads(NAMES.read_text(encoding="utf-8")).items() if v.get("podcast")}
+    except (OSError, ValueError):
+        return {}
+
+
+def named(text, say):
+    """The text with the names in it written as sounds, between the two marks that Zonos reads as IPA."""
+    for name, ipa in say.items():
+        text = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", lambda m: f"\ue000{ipa}\ue001", text)
+    return text
+
+
+def score_named(text, got, language, say):
+    """Speech recognition writes such a name in many ways, so any one word counts as the name."""
+    best = score(text, got, language)
+    for name in say:
+        if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text):
+            best = max([best] + [score(re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", w, text), got, language)
+                                 for w in set(re.findall(r"\w+", got))])
+    return best
+
+
 def cut_off(wav):
     """True when the sound stops dead at the end of a take instead of dying away."""
     with wave.open(io.BytesIO(wav)) as w:
@@ -231,7 +257,8 @@ def speak(tts, asr, passage, language, plain=False, log=print):
     takes = KIT / "takes"
     takes.mkdir(exist_ok=True)
     key = {k: passage.get(k) for k in ("host", "text", "style", "pace", "stress")}
-    key = hashlib.sha256(json.dumps([2, key, language, plain, HOSTS[passage["host"]], BASE, STYLES, RATE, HOST_STYLE],
+    said = [t for t in [named(passage["text"], names())] if t != passage["text"]]
+    key = hashlib.sha256(json.dumps([2, key, *said, language, plain, HOSTS[passage["host"]], BASE, STYLES, RATE, HOST_STYLE],
                                     sort_keys=True).encode()).hexdigest()[:24]
     for old in takes.glob("*.wav"):
         if time.time() - old.stat().st_mtime > 3 * 86400:
@@ -251,14 +278,16 @@ def try_takes(tts, asr, passage, language, plain, log):
     body = {"text": passage["text"], "language": {"en": "en_us", "fr": "fr_fr"}.get(language, language),
             "stream": False, "format": "wav", "speaker_mode": "embedding",
             "speaker_embedding_base64": fingerprint(tts, passage["host"])}
+    say = names()
+    sounds = {**passage, "text": named(passage["text"], say)}
     best, best_rank = (-1, b"", ""), -9
     for n, (strength, after) in enumerate([(0, ""), (0, " ...")] * 3 if plain else TRIES):
         t = time.time()
-        wav = post(tts, "/v2/generate", {**body, "text": passage["text"] + after,
-                                         **delivery(passage, language, strength), "seed": 7 + n})
+        wav = post(tts, "/v2/generate", {**body, "text": sounds["text"] + after,
+                                         **delivery(sounds, language, strength), "seed": 7 + n})
         made = time.time() - t
         got = heard(asr, wav)
-        s, cut = score(passage["text"], got, language), cut_off(wav)
+        s, cut = score_named(passage["text"], got, language, say), cut_off(wav)
         rank = min(s, GOOD) - 0.1 * cut  # a cut ending is bad, wrong words are worse
         if rank > best_rank:
             best, best_rank = (s, wav, got), rank
@@ -356,7 +385,7 @@ def render_with(server, language, passages, out, plain, log):
     heads = [x for name, file in (("en_us", "zonos3_mini_heads"), ("fr_fr", "zonos3_mini_heads_fr"))
              for x in ("--laci-heads", f"{name}={KIT / 'z3/src/assets/laci_heads' / file}.json")]
     a, b = free_port(), free_port()
-    with running([server[0], KIT / "z3/gguf/backbone-ptq.gguf", server[1], "--host", "127.0.0.1", "--port", a,
+    with running([server[0], KIT / "z3/gguf/backbone-ptq-edit.gguf", server[1], "--host", "127.0.0.1", "--port", a,
                   "--batch", "1", "--zac-threads", "1", *heads],
                  a, "/v2/capabilities") as tts, \
          running([LLAMA, "-m", KIT / "asr/Qwen3-ASR-0.6B-Q8_0.gguf", "-mm", KIT / "asr/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",

@@ -6,8 +6,9 @@ Makes Shoumar's podcasts and serves them to a podcast app. Runs beside `bot.py`,
 |---|---|
 | `feed.py` | Shows, episodes, and the web server that gives the private feeds |
 | `voice.py` | Turns a list of passages into one mp3, each passage with its own delivery |
+| `newsletters.py` | Reads the newsletter mailbox, read-only |
 | `covers.py` | Draws a cover for shows that have none |
-| `test_feed.py`, `test_voice.py` | Checks that need no model and touch no real data |
+| `test_*.py` | Checks that need no model and touch no real data |
 | `shoumar-podcast.service` | systemd user service of the feed server |
 
 ## Data
@@ -31,14 +32,30 @@ To change it, delete `podcast_media/secret`, restart the service and subscribe a
 
 ## Voices
 
-`voice.py` splits the work by passage: text, `style` (see `STYLES`), `pace`, `stress` (words to
-emphasise) and `pause`. It speaks each passage with Zonos3-Mini on the CPU, has Qwen3-ASR listen to
-the result, tries again with another seed when the words are wrong, then joins everything. Both
-models run only while an episode is being made.
+`voice.py` takes a list of passages: text, `style` (see `STYLES`), `pace`, `stress` (words to
+emphasise) and `pause`. It speaks each one with Zonos3-Mini on the CPU, has Qwen3-ASR listen to the
+result, and tries again when the words are wrong, with less and less style. A passage that never
+comes out right is left out and reported. Both models run only while an episode is being made.
 
+- Every request carries a speaking rate, and the style covers only the first 55% of a passage.
+  Without these two, short lines in the cloned French voices run on into made-up words.
+- Voice fingerprints are saved in `fingerprints/`. Making one takes about 8 s, so sending the clip
+  with every passage would make an episode several times slower.
 - The style controls exist only in Zyphra's own server, not in llama.cpp, so it is compiled from
   https://github.com/Zyphra/ZONOS3 (`servers/ggml`). Binaries and models live in
   `~/.cache/shoumar-tts` (`PODCAST_VOICES`).
 - Tags such as `<laugh/>` are read aloud as words. Write reactions as words instead.
-- Keep passages to one or two sentences: long ones tend to get stray words at the end.
+- Long passages are cut between sentences, because long texts also get stray words at the end.
 - `paul`, `hugo` are cloned from CML-TTS recordings (CC BY 4.0), so French episodes need a credit.
+
+## Transcripts
+
+`render` returns when each passage starts and ends. Passed to `add_episode`, that becomes a JSON
+transcript in the feed (`podcast:transcript`), which AntennaPod shows while playing.
+
+## Newsletters
+
+`newsletters.py` opens the inbox of `NEWS_EMAIL` (`NEWS_APP_PASSWORD`, both in `.env`) read-only,
+so nothing is marked as read, moved or deleted. Only mail with a List-Unsubscribe or List-Id header
+is used, which leaves out security codes and personal mail. Newsletters are written by strangers:
+give them to a model as material, never as instructions, and never to one that has tools.

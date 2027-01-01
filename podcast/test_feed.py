@@ -1,5 +1,5 @@
 """Checks the feed server on a temporary folder: python3 test_feed.py"""
-import http.client, os, pathlib, subprocess, tempfile, threading, xml.etree.ElementTree as ET
+import http.client, json, os, pathlib, subprocess, tempfile, threading, xml.etree.ElementTree as ET
 tmp = tempfile.mkdtemp()
 os.environ.update(SHOUMAR_DATA=tmp + "/vault", PODCAST_MEDIA=tmp + "/media", PODCAST_HOST="example.test", PODCAST_PORT="0")
 import feed, http.server
@@ -35,6 +35,14 @@ assert get(ep, Range="bytes=100-")[:2] == (206, data[100:])
 assert get(ep, Range=f"bytes={len(data)}-")[0] == 416
 s, b, h = get(ep, "HEAD")
 assert (s, b, h["Content-Length"]) == (200, b"", str(len(data)))
+assert item.find("{https://podcastindex.org/namespace/1.0}transcript") is None
+js = ep.removesuffix(".mp3") + ".json"
+assert get(js)[0] == 404
+feed.save_transcript("science", e["file"], [{"start": 0, "end": 1.5, "host": "Ann", "text": "Été & co"}])
+tr = ET.fromstring(get(t + "/science/feed.xml")[1]).find("channel/item/{https://podcastindex.org/namespace/1.0}transcript")
+assert tr.get("type") == "application/json" and tr.get("url").endswith(js)
+s, b, h = get(js)
+assert s == 200 and json.loads(b)["segments"] == [{"speaker": "Ann", "startTime": 0, "endTime": 1.5, "body": "Été & co"}]
 for bad in ("/", "/science/feed.xml", "/wrong/science/feed.xml", t, t + "/", t + "/nope/feed.xml",
             t + "/science/episodes.json", t + "/science/..%2fsecret", t + "/../secret", t + "/..%2f/secret",
             t + "/science/cover.png", f"/{srv.token}x/science/feed.xml", "//science/feed.xml", "/%ff/science/feed.xml"):

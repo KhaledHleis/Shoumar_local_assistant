@@ -1,7 +1,7 @@
 """Podcast shows, episodes and the private feed server. See podcast/README.md.
 
 python3 feed.py serve                                   run the feed server (systemd does this)
-python3 feed.py add <show> <mp3> <title> <notes file>   publish an episode
+python3 feed.py add <show> <mp3> <title> <notes file> [segments.json]   publish an episode
 python3 feed.py links                                   print the feed addresses
 """
 import datetime, email.utils, hashlib, hmac, html, http.server, json, os, pathlib, re, secrets
@@ -67,7 +67,14 @@ def episodes(show):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
 
 
-def add_episode(show, mp3, title, notes, now=None):
+def save_transcript(show, name, segments):
+    """segments: [{"start", "end", "host", "text"}], as voice.render returns them."""
+    data = {"version": "1.0.0", "segments": [{"speaker": s["host"], "startTime": s["start"], "endTime": s["end"],
+                                              "body": s["text"]} for s in segments if s["text"].strip()]}
+    write_atomic(MEDIA / show / (name.removesuffix(".mp3") + ".json"), json.dumps(data, ensure_ascii=False).encode())
+
+
+def add_episode(show, mp3, title, notes, segments=None, now=None):
     """Copy an mp3 into a show and list it. Returns the episode's entry."""
     if show not in shows():
         raise ValueError(f"no show called {show}")
@@ -82,6 +89,8 @@ def add_episode(show, mp3, title, notes, now=None):
     entry = {"id": hashlib.sha256(f"{show}/{name}".encode()).hexdigest()[:20], "file": name, "title": title,
              "notes": notes, "published": now.isoformat(), "seconds": round(seconds),
              "bytes": (MEDIA / show / name).stat().st_size}
+    if segments:
+        save_transcript(show, name, segments)
     write_atomic(MEDIA / show / "episodes.json",
                  json.dumps([entry] + episodes(show), indent=2, ensure_ascii=False).encode())
     return entry
@@ -103,12 +112,18 @@ def feed_xml(show, base):
     for e in episodes(show):
         date = email.utils.format_datetime(datetime.datetime.fromisoformat(e["published"]))
         notes = notes_html(e["notes"]).replace("]]>", "]]&gt;")
+        link = f"{base}/{show}/{urllib.parse.quote(e['file'])}"
+        transcript = ""
+        if (MEDIA / show / e["file"]).with_suffix(".json").exists():
+            transcript = (f'<podcast:transcript url={quoteattr(link.removesuffix(".mp3") + ".json")} '
+                          f'type="application/json" language="{s["language"]}"/>')
         items.append(f"""<item><title>{escape(e["title"])}</title><guid isPermaLink="false">{e["id"]}</guid>
 <pubDate>{date}</pubDate><description><![CDATA[{notes}]]></description>
 <itunes:duration>{e["seconds"]}</itunes:duration>
-<enclosure url={quoteattr(f"{base}/{show}/{urllib.parse.quote(e['file'])}")} length="{e["bytes"]}" type="audio/mpeg"/></item>""")
+{transcript}<enclosure url={quoteattr(link)} length="{e["bytes"]}" type="audio/mpeg"/></item>""")
     return f"""<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+ xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel>
 <title>{escape(s["title"])}</title><link>{escape(base)}/{show}/feed.xml</link>
 <description>{escape(s["description"])}</description><language>{s["language"]}</language>
 <itunes:author>Shoumar</itunes:author><itunes:block>Yes</itunes:block><itunes:explicit>false</itunes:explicit>
@@ -148,6 +163,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_file(MEDIA / show / name, "image/png")
         if name in {e["file"] for e in episodes(show)}:
             return self.send_file(MEDIA / show / name, "audio/mpeg")
+        if name.endswith(".json") and name.removesuffix(".json") + ".mp3" in {e["file"] for e in episodes(show)}:
+            return self.send_file(MEDIA / show / name, "application/json")
         self.answer(404)
 
     do_HEAD = do_GET
@@ -209,7 +226,8 @@ if __name__ == "__main__":
     elif cmd == "links":
         for s, info in shows().items():
             print(f"{info['title']}: https://{public_host()}/{token()}/{s}/feed.xml")
-    elif cmd == "add" and len(sys.argv) == 6:
-        print(add_episode(sys.argv[2], sys.argv[3], sys.argv[4], pathlib.Path(sys.argv[5]).read_text("utf-8")))
+    elif cmd == "add" and len(sys.argv) in (6, 7):
+        parts = json.loads(pathlib.Path(sys.argv[6]).read_text("utf-8")) if len(sys.argv) == 7 else None
+        print(add_episode(*sys.argv[2:5], pathlib.Path(sys.argv[5]).read_text("utf-8"), parts))
     else:
         sys.exit(__doc__)

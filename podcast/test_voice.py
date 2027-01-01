@@ -2,17 +2,22 @@
 import array
 import voice as v
 
-assert v.score("L’année commence à Pâques !", "l'année commence à pâques") == 1
-assert v.score("Bonjour à tous", "Bonjour à tous. Non.") < 0.9
-long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen"
-assert v.score(long, long + " no") < 0.97  # one stray word at the end is never accepted
+assert v.score("L’année commence à Pâques !", "l'annee commence à pâques") == 1
+assert v.score("Bonjour à tous", "Bonjour à tous. Non.") < v.USABLE
+long = "Franchement, je ne m'attendais pas à cette réponse, et pourtant elle est très simple !"
+assert v.score(long, long + " Non.") < v.GOOD  # stray words at the end are never accepted
 
-d, s = v.controls({"text": "Why today? Today!", "style": "curious", "pace": 9, "stress": ["today", "absent"]}, "en")
-assert d["delivery.tempo"] == 1.5 and d["expressive.expressive"] == 5
-assert [(x["start"], x["end"]) for x in s] == [(4, 9)]
-assert v.controls({"text": "a"}, "fr")[0]["delivery.tempo"] == -0.5
-assert v.controls({"text": "a", "stress": ["a"]}, "fr", plain=True) == ({}, [])
-assert "delivery.conversational" not in v.controls({"text": "a", "style": "serious"}, "en")[0]
+d = v.delivery({"text": "Why today? Today!", "style": "curious", "pace": 9, "stress": ["today", "absent"]}, "en")
+style, stress = d["control_spans"]
+assert d["condition_values"] == {"speaking_rate": 18} and style["controls"]["expressive.expressive"] == 5
+assert (style["start"], style["end"], stress["start"], stress["end"]) == (0, 9, 4, 9)
+assert v.delivery({"text": "abcd", "style": "warm"}, "fr", 0.5)["control_spans"][0]["controls"]["mood.valence"] == 1
+assert v.delivery({"text": "a", "stress": ["a"]}, "fr", 0) == {"condition_values": {"speaking_rate": 12}}
+assert "delivery.conversational" not in v.delivery({"text": "a", "style": "serious"}, "en")["control_spans"][0]["controls"]
+
+cut = v.split_long([{"host": "a", "text": "Un deux trois ! Quatre ? " + "Cinq six sept huit. " * 6, "pause": 1}])
+assert len(cut) == 2 and all(len(p["text"]) <= 110 for p in cut) and [p["pause"] for p in cut] == [0.2, 1]
+assert v.split_long([{"host": "a", "text": "Court."}]) == [{"host": "a", "text": "Court."}]
 
 rate = 1000
 pcm = array.array("h", [0] * 500 + [5000] * 200 + [0] * 900).tobytes()
